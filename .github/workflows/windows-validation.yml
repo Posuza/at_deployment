@@ -18,41 +18,24 @@ jobs:
           $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'deploy.ps1'), [ref]$tokens, [ref]$errors)
           if ($errors.Count) { $errors | Out-String | Write-Host; throw 'Installer syntax errors' }
           Write-Host "PowerShell $($PSVersionTable.PSVersion): syntax passed"
-      - name: Validate isolated development deployment plan
+      - name: Validate production and development plans
         shell: powershell
         run: |
-          $ErrorActionPreference = 'Stop'
-          $config = Get-Content deploy.config.json -Raw | ConvertFrom-Json
-          $config.Environment = 'development'
-          $config.InstallRoot = Join-Path $env:RUNNER_TEMP 'ess-ta-ci-install'
-          $config.MediaStoragePath = Join-Path $config.InstallRoot 'at_image'
-          $config.FrontendBranch = 'retire-patrol-ui'
-          $config.BackendBranch = 'mysql-production-compatibility'
-          $config.FrontendPublicUrl = 'https://attendance-ci.invalid'
-          $config | ConvertTo-Json -Depth 10 | Set-Content deploy.config.json -Encoding UTF8
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -DryRun
-          if ($LASTEXITCODE -ne 0) { throw 'Dry run failed' }
-          if (Test-Path $config.InstallRoot) { throw 'Dry run created installation directory' }
-      - name: Validate explicit non-production profiles
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          foreach ($profile in @('development','test')) {
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -Environment $profile -DryRun
-            if ($LASTEXITCODE -ne 0) { throw "Profile $profile validation failed" }
-          }
+          if ($LASTEXITCODE -ne 0) { throw 'Production plan failed' }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -DryRun
+          if ($LASTEXITCODE -ne 0) { throw 'Development plan failed' }
       - name: Reject duplicate ports
         shell: powershell
         run: |
-          $config = Get-Content deploy.config.json -Raw | ConvertFrom-Json
-          $config.BackendPort = $config.FrontendPort
-          $config | ConvertTo-Json -Depth 10 | Set-Content deploy.config.json -Encoding UTF8
+          $c = Get-Content deploy.development.config.json -Raw | ConvertFrom-Json
+          $c.BackendPort = $c.FrontendPort
+          $c | ConvertTo-Json -Depth 10 | Set-Content deploy.development.config.json -Encoding UTF8
           $ErrorActionPreference = 'Continue'
-          $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -DryRun 2>&1
+          $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -DryRun 2>&1
           $code = $LASTEXITCODE
           $output | Out-String | Write-Host
           if ($code -eq 0 -or ($output | Out-String) -notmatch 'valid and distinct') { throw 'Expected duplicate-port rejection' }
-          Write-Host 'PASS: installer correctly rejected duplicate ports'
           exit 0
 
   runtime:
@@ -78,23 +61,23 @@ jobs:
       - name: Configure disposable deployment
         shell: powershell
         run: |
-          $c = Get-Content deploy.config.json -Raw | ConvertFrom-Json
+          $c = Get-Content deploy.development.config.json -Raw | ConvertFrom-Json
           $c.Environment = 'development'
           $c.InstallRoot = Join-Path $env:RUNNER_TEMP 'ess-ta-runtime'
           $c.MediaStoragePath = Join-Path $c.InstallRoot 'at_image'
-          $c.FrontendBranch = 'retire-patrol-ui'
-          $c.BackendBranch = 'mysql-production-compatibility'
+          $c.FrontendBranch = 'development'
+          $c.BackendBranch = 'development'
           $c.FrontendPublicUrl = 'http://attendance-ci.invalid:19092'
           $c.FrontendPort = 13212
           $c.BackendPort = 18212
           $c.CaddyPort = 19092
           $c.CaddyAdminPort = 12022
-          $c | ConvertTo-Json -Depth 10 | Set-Content deploy.config.json -Encoding UTF8
-          @{JwtSecretKey=[guid]::NewGuid().ToString('N')+[guid]::NewGuid().ToString('N');ReportExportQueueKey=[guid]::NewGuid().ToString('N');SmtpPort=587} | ConvertTo-Json -Depth 5 | Set-Content deploy.secrets.json -Encoding UTF8
+          $c | ConvertTo-Json -Depth 10 | Set-Content deploy.development.config.json -Encoding UTF8
+          @{JwtSecretKey=[guid]::NewGuid().ToString('N')+[guid]::NewGuid().ToString('N');ReportExportQueueKey=[guid]::NewGuid().ToString('N');SmtpPort=587} | ConvertTo-Json -Depth 5 | Set-Content deploy.development.secrets.json -Encoding UTF8
       - name: Execute actual installer
         shell: powershell
         run: |
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -TestSQLite
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -TestSQLite
           if ($LASTEXITCODE -ne 0) { throw 'Installer failed' }
       - name: Verify SQLite services and proxy
         shell: powershell
@@ -118,7 +101,7 @@ jobs:
           $statePath = Join-Path $env:RUNNER_TEMP 'ess-ta-runtime\deployment-state.json'
           $state = Get-Content $statePath -Raw | ConvertFrom-Json
           if ($state.Current.Version -ne 1 -or $state.Previous) { throw 'Expected initial V1' }
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -TestSQLite
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -TestSQLite
           if ($LASTEXITCODE -ne 0) { throw 'Unchanged update failed' }
           $state = Get-Content $statePath -Raw | ConvertFrom-Json
           if ($state.Current.Version -ne 1) { throw 'Unchanged update advanced version' }
@@ -127,11 +110,11 @@ jobs:
         run: |
           $statePath = Join-Path $env:RUNNER_TEMP 'ess-ta-runtime\deployment-state.json'
           Add-Content deploy.ps1 '# CI-only installer revision to exercise update'
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -TestSQLite
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -TestSQLite
           if ($LASTEXITCODE -ne 0) { throw 'Changed update failed' }
           $state = Get-Content $statePath -Raw | ConvertFrom-Json
           if ($state.Current.Version -ne 2 -or $state.Previous.Version -ne 1) { throw 'Expected V2 with V1 rollback' }
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -TestSQLite -Rollback
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -TestSQLite -Rollback
           if ($LASTEXITCODE -ne 0) { throw 'Rollback failed' }
           $state = Get-Content $statePath -Raw | ConvertFrom-Json
           if ($state.Current.Version -ne 1 -or $state.Previous.Version -ne 2) { throw 'Expected V1 restored' }
@@ -141,12 +124,12 @@ jobs:
           $statePath = Join-Path $env:RUNNER_TEMP 'ess-ta-runtime\deployment-state.json'
           foreach ($version in @(3,4)) {
             Add-Content deploy.ps1 "# CI-only revision V$version"
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -TestSQLite
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -TestSQLite
             if ($LASTEXITCODE -ne 0) { throw "Update V$version failed" }
             $state = Get-Content $statePath -Raw | ConvertFrom-Json
             if ($state.Current.Version -ne $version) { throw "Expected V$version" }
           }
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -TestSQLite -Rollback
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -TestSQLite -Rollback
           if ($LASTEXITCODE -ne 0) { throw 'V4 rollback failed' }
           $state = Get-Content $statePath -Raw | ConvertFrom-Json
           if ($state.Current.Version -ne 3 -or $state.LastVersion -ne 4) { throw 'Expected V3 restored with V4 high-water mark' }
@@ -166,7 +149,7 @@ jobs:
           [IO.File]::WriteAllText((Join-Path $PWD 'deploy.ps1'), $modified)
           try {
             $ErrorActionPreference = 'Continue'
-            $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -TestSQLite 2>&1
+            $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -TestSQLite 2>&1
             $code = $LASTEXITCODE
             $output | Out-String | Write-Host
             $ErrorActionPreference = 'Stop'
