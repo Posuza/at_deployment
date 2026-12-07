@@ -46,3 +46,96 @@ jobs:
           if ($code -eq 0 -or ($output | Out-String) -notmatch 'valid and distinct') { throw 'Expected duplicate-port rejection' }
           Write-Host 'PASS: installer correctly rejected duplicate ports'
           exit 0
+
+  runtime:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install isolated Windows dependencies
+        shell: powershell
+        run: |
+          choco install mysql --version=8.4.8 -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'MySQL installation failed' }
+          choco install servy -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'Servy installation failed' }
+          $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User') + ';' + $env:Path
+          $mysql = Get-ChildItem 'C:\Program Files\MySQL' -Filter mysql.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (!$mysql) { $mysql = Get-ChildItem 'C:\tools' -Filter mysql.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 }
+          if (!$mysql) { throw 'mysql.exe not found' }
+          $mysql.Directory.FullName | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          $servy = Get-Command servy-cli -ErrorAction SilentlyContinue
+          if (!$servy) { $servy = Get-ChildItem 'C:\Program Files' -Filter servy-cli.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1; if (!$servy) { throw 'servy-cli not found' }; $servy.Directory.FullName | Out-File $env:GITHUB_PATH -Append -Encoding utf8 }
+          else { (Split-Path $servy.Source) | Out-File $env:GITHUB_PATH -Append -Encoding utf8 }
+      - name: Start disposable MySQL database
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'ess-mysql-data'
+          $mysqld = Join-Path (Split-Path (Get-Command mysql.exe).Source) 'mysqld.exe'
+          & $mysqld --no-defaults --initialize-insecure "--datadir=$dir" --console
+          if ($LASTEXITCODE -ne 0) { throw 'MySQL initialization failed' }
+          Start-Process $mysqld -ArgumentList @('--no-defaults', "--datadir=`"$dir`"", '--port=33317', '--bind-address=127.0.0.1', '--console') -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'mysql-error.log') -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'mysql-output.log')
+          $ready = $false
+          for ($i=0; $i -lt 60; $i++) {
+            & mysqladmin.exe --no-defaults -h 127.0.0.1 -P 33317 -u root ping 2>$null
+            if ($LASTEXITCODE -eq 0) { $ready=$true; break }
+            Start-Sleep 2
+          }
+          if (!$ready) { throw 'Disposable MySQL did not start' }
+          & mysql.exe --no-defaults -h 127.0.0.1 -P 33317 -u root -e "CREATE DATABASE attendance_ci; CREATE USER 'ess_ci'@'127.0.0.1' IDENTIFIED BY 'ci-only-password'; GRANT ALL ON attendance_ci.* TO 'ess_ci'@'127.0.0.1';"
+          if ($LASTEXITCODE -ne 0) { throw 'Database setup failed' }
+      - name: Configure disposable deployment
+        shell: powershell
+        run: |
+          $c = Get-Content deploy.config.json -Raw | ConvertFrom-Json
+          $c.Environment = 'development'
+          $c.InstallRoot = Join-Path $env:RUNNER_TEMP 'ess-ta-runtime'
+          $c.MediaStoragePath = Join-Path $c.InstallRoot 'at_image'
+          $c.FrontendBranch = 'retire-patrol-ui'
+          $c.BackendBranch = 'mysql-production-compatibility'
+          $c.FrontendPublicUrl = 'http://attendance-ci.invalid:19092'
+          $c.FrontendPort = 13212
+          $c.BackendPort = 18212
+          $c.CaddyPort = 19092
+          $c.CaddyAdminPort = 12022
+          $c | ConvertTo-Json -Depth 10 | Set-Content deploy.config.json -Encoding UTF8
+          @{JwtSecretKey=[guid]::NewGuid().ToString('N')+[guid]::NewGuid().ToString('N');ReportExportQueueKey=[guid]::NewGuid().ToString('N');db=@{host='127.0.0.1';port=33317;name='attendance_ci';user='ess_ci';password='ci-only-password'};SmtpPort=587} | ConvertTo-Json -Depth 5 | Set-Content deploy.secrets.json -Encoding UTF8
+      - name: Execute actual installer
+        shell: powershell
+        run: |
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Installer failed' }
+      - name: Verify services and proxy
+        shell: powershell
+        run: |
+          foreach ($name in @('ess-ta-dev-frontend','ess-ta-dev-backend','ess-ta-dev-caddy')) {
+            if ((Get-Service $name).Status -ne 'Running') { throw "Service not running: $name" }
+          }
+          foreach ($url in @('http://127.0.0.1:13212/','http://127.0.0.1:18212/health','http://127.0.0.1:19092/api/health','http://127.0.0.1:19092/workspace/team-schedule','http://127.0.0.1:12022/config/')) {
+            if ((Invoke-WebRequest $url -UseBasicParsing -TimeoutSec 15).StatusCode -ne 200) { throw "Health failed: $url" }
+          }
+          $root = Join-Path $env:RUNNER_TEMP 'ess-ta-runtime'
+          if (!((Get-Item (Join-Path $root 'uploads')).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Media junction missing' }
+          Push-Location (Join-Path $root 'backend')
+          try {
+            $env:ESS_TEST_MYSQL_URL='mysql+pymysql://ess_ci:ci-only-password@127.0.0.1:33317/attendance_ci'
+            & .\.venv\Scripts\python.exe -m unittest discover -s tests -p 'test_*.py' -v
+            if ($LASTEXITCODE -ne 0) { throw 'Backend tests failed' }
+          } finally { Pop-Location }
+      - name: Clean up disposable services
+        if: always()
+        shell: powershell
+        run: |
+          foreach ($name in @('ess-ta-dev-caddy','ess-ta-dev-frontend','ess-ta-dev-backend')) {
+            if (Get-Service $name -ErrorAction SilentlyContinue) {
+              Stop-Service $name -Force -ErrorAction SilentlyContinue
+              & sc.exe delete $name
+            }
+          }
+          exit 0
