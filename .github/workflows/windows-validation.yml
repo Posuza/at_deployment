@@ -104,6 +104,20 @@ jobs:
             & .\.venv\Scripts\python.exe -m unittest discover -s tests -p 'test_*.py' -v
             if ($LASTEXITCODE -ne 0) { throw 'Backend tests failed' }
           } finally { Pop-Location }
+      - name: Collect Windows runtime failure diagnostics
+        if: failure()
+        shell: powershell
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'ess-ta-runtime'
+          $logs = Join-Path $root 'logs'
+          if (Test-Path $logs) {
+            Get-ChildItem $logs -Recurse -File -Filter '*.log' | ForEach-Object {
+              Write-Host "=== $($_.FullName) ==="
+              Get-Content $_.FullName -Tail 120
+            }
+          }
+          Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Service Control Manager'; StartTime=(Get-Date).AddMinutes(-30)} -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'ess-ta-dev' } | Select-Object -First 20 TimeCreated,Id,Message | Format-List
+          Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-30)} -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'ess-ta-dev|Servy|uvicorn' } | Select-Object -First 20 TimeCreated,Id,Message | Format-List
       - name: Clean up disposable services
         if: always()
         shell: powershell
