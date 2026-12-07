@@ -6,7 +6,7 @@ Only `deploy.ps1` is tracked as a PowerShell script. Like the reference deployer
 
 ## Required layout
 
-Run `deploy.ps1` from a checkout containing sibling `backend`, `frontend`, and `database` folders. The source checkout may be the current `ess_ta` folder; `SourceRoot` in `deploy.config.json` defaults to its parent. The Windows server needs PowerShell 5.1, administrator access, Python, Node/npm, `robocopy`, `servy-cli`, and a Caddy executable. Set `CaddyExe` to its actual path. This script does not download prerequisites.
+Run `deploy.ps1` from the deployment repository. `SourceRoot` in `deploy.config.json` defaults to its parent. With `GitSync: true`, the script clones the configured frontend and backend repositories there if missing, or fetches and fast-forwards clean checkouts on their configured branches. It stops if a checkout has local changes or a different remote. Put `database/guts_ess_final.db` in `SourceRoot` before the first deployment. The Windows server needs PowerShell 5.1, administrator access, Git, Python, Node/npm, `robocopy`, `servy-cli`, and a Caddy executable. Set `CaddyExe` to its actual path. The script does not download prerequisites.
 
 The installed layout is:
 
@@ -24,7 +24,7 @@ The backend currently **requires SQLite** and resolves its database as `backend/
 
 ## Configure and deploy
 
-1. Edit `deploy.config.json`. Set `InstallRoot`, `CaddyExe`, `PublicOrigin`, and ports for the server. `PublicOrigin` is the exact URL users open, without a trailing slash. Use `http://SERVER_IP:9092` for direct LAN access or the HTTPS origin of an upstream proxy. Both service ports must be free.
+1. Edit `deploy.config.json`. The `BackendRepo` and `FrontendRepo` values match this project's GitHub remotes on `main`. Set `InstallRoot`, `CaddyExe`, `PublicOrigin`, and ports for the server. `PublicOrigin` is the exact URL users open, without a trailing slash. Use `http://SERVER_IP:9092` for direct LAN access or the HTTPS origin of an upstream proxy. Both service ports must be free. Set `GitSync` to `false` to deploy an existing local source checkout without Git operations.
 2. Copy `deploy.secrets.example.json` to `deploy.secrets.json`. Replace both random secret placeholders. SMTP fields can remain empty if email is unused. `deploy.secrets.json` is gitignored.
 3. From an elevated PowerShell in `at_deployment`, inspect the plan, then deploy:
 

@@ -1,5 +1,10 @@
 {
   "SourceRoot": "..",
+  "BackendRepo": "https://github.com/Posuza/ESS_AT_BACKEND.git",
+  "BackendBranch": "main",
+  "FrontendRepo": "https://github.com/Posuza/ESS_AT_FRONTEND.git",
+  "FrontendBranch": "main",
+  "GitSync": true,
   "InstallRoot": "C:\\ESS\\ess_ta",
   "DatabaseSource": "database/guts_ess_final.db",
   "PublicOrigin": "http://localhost:9092",

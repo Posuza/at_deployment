@@ -43,6 +43,28 @@ function Dotenv-Line([string]$key, [string]$value) {
 function Write-Utf8([string]$path, [string]$value) {
     [IO.File]::WriteAllText($path, $value, (New-Object System.Text.UTF8Encoding($false)))
 }
+function Sync-Repository([string]$url, [string]$branch, [string]$destination) {
+    if (Test-Path $destination) {
+        if (-not (Test-Path (Join-Path $destination '.git'))) { throw "Existing source is not a Git checkout: $destination" }
+        $currentUrl = (& git -C $destination remote get-url origin).Trim()
+        Assert-Exit "Read Git remote at $destination"
+        if ($currentUrl -ne $url) { throw "Git remote mismatch at $destination (expected $url)" }
+        if ($DryRun) { Write-Host "Would fetch and fast-forward $destination from $url ($branch)"; return }
+        $dirty = & git -C $destination status --porcelain
+        Assert-Exit "Check Git status at $destination"
+        if ($dirty) { throw "Uncommitted changes in $destination; commit or use a clean checkout before deployment" }
+        $currentBranch = (& git -C $destination branch --show-current).Trim()
+        Assert-Exit "Read Git branch at $destination"
+        if ($currentBranch -ne $branch) { throw "Expected branch $branch at $destination, found $currentBranch" }
+        & git -C $destination fetch origin $branch; Assert-Exit "Fetch $url"
+        & git -C $destination merge --ff-only "origin/$branch"; Assert-Exit "Fast-forward $destination"
+    } else {
+        if ($DryRun) { Write-Host "Would clone $url ($branch) into $destination"; return }
+        New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force | Out-Null
+        & git clone --branch $branch --single-branch $url $destination
+        Assert-Exit "Clone $url"
+    }
+}
 function Ensure-Service([string]$name, [string]$script, [string]$arguments) {
     if (Get-Service -Name $name -ErrorAction SilentlyContinue) { return }
     $powerShell = (Get-Command powershell.exe -ErrorAction Stop).Source
@@ -62,13 +84,18 @@ function Wait-Health([string]$url) {
     throw "Health check failed: $url"
 }
 
-Assert-Path $backendSource 'Backend source'
-Assert-Path $frontendSource 'Frontend source'
 Assert-Path $databaseSource 'SQLite source database'
-Assert-Path (Join-Path $backendSource 'requirements.txt') 'Python requirements'
-Assert-Path (Join-Path $frontendSource 'package-lock.json') 'npm lockfile'
 if ([int]$config.BackendPort -eq [int]$config.ListenPort) { throw 'BackendPort and ListenPort must differ' }
 if ($config.PublicOrigin -notmatch '^https?://[^/]+$') { throw 'PublicOrigin must be an origin without a trailing slash' }
+if ($config.GitSync) {
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'Git is required when GitSync is enabled' }
+}
+if (-not $config.GitSync) {
+    Assert-Path $backendSource 'Backend source'
+    Assert-Path $frontendSource 'Frontend source'
+    Assert-Path (Join-Path $backendSource 'requirements.txt') 'Python requirements'
+    Assert-Path (Join-Path $frontendSource 'package-lock.json') 'npm lockfile'
+}
 if (-not $DryRun) {
     Assert-Path $secretsPath 'Deployment secrets'
     Assert-Path $config.CaddyExe 'Caddy executable'
@@ -82,11 +109,24 @@ Write-Host "Install: $installRoot"
 Write-Host "Public origin: $($config.PublicOrigin)"
 Write-Host "API: 127.0.0.1:$($config.BackendPort); Caddy: :$($config.ListenPort)"
 Write-Host "Database: $database (preserved on redeploy)"
-if ($DryRun) { Write-Host 'Dry run completed; no files, services, or database were changed.'; exit 0 }
+if ($DryRun) {
+    if ($config.GitSync) {
+        Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource
+        Sync-Repository ([string]$config.FrontendRepo) ([string]$config.FrontendBranch) $frontendSource
+    }
+    Write-Host 'Dry run completed; no files, services, or database were changed.'
+    exit 0
+}
 
 $secrets = Get-Content $secretsPath -Raw | ConvertFrom-Json
 if ([string]$secrets.JwtSecretKey -match '^REPLACE_' -or ([string]$secrets.JwtSecretKey).Length -lt 32) { throw 'Set a unique JwtSecretKey of at least 32 characters' }
 if ([string]$secrets.ReportExportQueueKey -match '^REPLACE_' -or ([string]$secrets.ReportExportQueueKey).Length -lt 16) { throw 'Set a unique ReportExportQueueKey of at least 16 characters' }
+if ($config.GitSync) {
+    Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource
+    Sync-Repository ([string]$config.FrontendRepo) ([string]$config.FrontendBranch) $frontendSource
+}
+Assert-Path (Join-Path $backendSource 'requirements.txt') 'Python requirements'
+Assert-Path (Join-Path $frontendSource 'package-lock.json') 'npm lockfile'
 
 New-Item -ItemType Directory -Path $installRoot, (Join-Path $installRoot 'database'), (Join-Path $installRoot 'uploads'), (Join-Path $installRoot 'exports'), $staging, $backup -Force | Out-Null
 if (-not (Test-Path $database)) {
