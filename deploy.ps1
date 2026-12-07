@@ -152,6 +152,15 @@ function Initialize-MediaStorage {
         New-Item -ItemType Junction -Path $uploadsAlias -Target $mediaStorage -ErrorAction Stop | Out-Null
     }
 }
+function Assert-PortsAvailable {
+    foreach ($port in $ports) {
+        $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue)
+        if ($listeners.Count -gt 0) {
+            $owners = ($listeners | Select-Object -ExpandProperty OwningProcess -Unique) -join ', '
+            throw "Configured port $port is already listening (PID: $owners). Resolve the conflict before deploying; no unrelated process will be stopped."
+        }
+    }
+}
 function Wait-Health([string]$url) {
     for ($attempt = 0; $attempt -lt 20; $attempt++) {
         try {
@@ -188,6 +197,7 @@ if (-not $DryRun) {
     $npmExe = $npmCommand.Source
     $nodeExe = (Get-Command node.exe -ErrorAction Stop).Source
     $existingServices = @(Get-Service -Name @($frontendService,$backendService,$workerService,$caddyService) -ErrorAction SilentlyContinue)
+    if ($existingServices.Count -eq 0) { Assert-PortsAvailable }
     $legacyRunners = @('run-frontend.ps1','run-backend.ps1','run-worker.ps1','run-caddy.ps1')
     if ($existingServices.Count -gt 0 -and ((-not (Test-Path (Join-Path $installRoot 'runtime.config.json'))) -or @($legacyRunners | Where-Object { Test-Path (Join-Path $installRoot $_) }).Count -gt 0)) {
         throw 'Legacy service registrations detected. Back up data and unregister the old ESS TA services using Servy before switching to the unified installer. Do not delete application or image directories.'
@@ -362,6 +372,7 @@ try {
         $service = Get-Service -Name $name -ErrorAction SilentlyContinue
         if ($service -and $service.Status -ne 'Stopped') { Stop-Service -Name $name -Force -ErrorAction Stop }
     }
+    Assert-PortsAvailable
     $legacyUploads = Join-Path $backend 'uploads'
     if ((Test-Path $legacyUploads) -and @(Get-ChildItem -LiteralPath $legacyUploads -Force).Count -gt 0) { throw 'Legacy backend/uploads contains files; reconcile them into persistent storage before deployment' }
     Initialize-MediaStorage
