@@ -1,0 +1,200 @@
+#Requires -Version 5.1
+#Requires -RunAsAdministrator
+param([switch]$DryRun)
+
+$ErrorActionPreference = 'Stop'
+$here = $PSScriptRoot
+$configPath = Join-Path $here 'deploy.config.json'
+$secretsPath = Join-Path $here 'deploy.secrets.json'
+$config = Get-Content $configPath -Raw | ConvertFrom-Json
+$sourceRoot = [IO.Path]::GetFullPath((Join-Path $here $config.SourceRoot))
+$installRoot = [IO.Path]::GetFullPath($config.InstallRoot)
+$backendSource = Join-Path $sourceRoot 'backend'
+$frontendSource = Join-Path $sourceRoot 'frontend'
+$databaseSource = [IO.Path]::GetFullPath((Join-Path $sourceRoot $config.DatabaseSource))
+$backend = Join-Path $installRoot 'backend'
+$frontend = Join-Path $installRoot 'frontend'
+$database = Join-Path $installRoot 'database\guts_ess_final.db'
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$staging = Join-Path $installRoot "staging-$stamp"
+$backup = Join-Path $installRoot "backup-$stamp"
+$backendStage = Join-Path $staging 'backend'
+$frontendStage = Join-Path $staging 'frontend'
+$caddyfile = Join-Path $installRoot 'Caddyfile'
+$oldCaddyfile = $null
+$backendMoved = $false
+$frontendMoved = $false
+
+function Assert-Path([string]$path, [string]$label) {
+    if (-not (Test-Path $path)) { throw "$label not found: $path" }
+}
+function Assert-Exit([string]$label) {
+    if ($LASTEXITCODE -ne 0) { throw "$label failed (exit $LASTEXITCODE)" }
+}
+function Copy-Source([string]$source, [string]$destination) {
+    New-Item -ItemType Directory -Path $destination -Force | Out-Null
+    & robocopy.exe $source $destination /E /NFL /NDL /NJH /NJS /NP /XD .git .venv node_modules dist __pycache__ /XF .env .env.* *.pyc
+    if ($LASTEXITCODE -gt 7) { throw "Could not copy $source (robocopy exit $LASTEXITCODE)" }
+}
+function Dotenv-Line([string]$key, [string]$value) {
+    if ($value -match "[`r`n]") { throw "$key contains a newline" }
+    return "$key=`"$($value.Replace('\','\\').Replace('"','\"'))`""
+}
+function Write-Utf8([string]$path, [string]$value) {
+    [IO.File]::WriteAllText($path, $value, (New-Object System.Text.UTF8Encoding($false)))
+}
+function Ensure-Service([string]$name, [string]$script, [string]$arguments) {
+    if (Get-Service -Name $name -ErrorAction SilentlyContinue) { return }
+    $powerShell = (Get-Command powershell.exe -ErrorAction Stop).Source
+    $parameters = "-NoProfile -ExecutionPolicy Bypass -File `"$script`" $arguments"
+    & servy-cli install --name="$name" --path="$powerShell" --params="$parameters"
+    Assert-Exit "Install service $name"
+    if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { throw "Service $name was not registered" }
+}
+function Wait-Health([string]$url) {
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        try {
+            $response = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 2
+            if ($response.StatusCode -eq 200) { return }
+        } catch { }
+        Start-Sleep -Seconds 1
+    }
+    throw "Health check failed: $url"
+}
+
+Assert-Path $backendSource 'Backend source'
+Assert-Path $frontendSource 'Frontend source'
+Assert-Path $databaseSource 'SQLite source database'
+Assert-Path (Join-Path $backendSource 'requirements.txt') 'Python requirements'
+Assert-Path (Join-Path $frontendSource 'package-lock.json') 'npm lockfile'
+if ([int]$config.BackendPort -eq [int]$config.ListenPort) { throw 'BackendPort and ListenPort must differ' }
+if ($config.PublicOrigin -notmatch '^https?://[^/]+$') { throw 'PublicOrigin must be an origin without a trailing slash' }
+if (-not $DryRun) {
+    Assert-Path $secretsPath 'Deployment secrets'
+    Assert-Path $config.CaddyExe 'Caddy executable'
+    if (-not (Get-Command servy-cli -ErrorAction SilentlyContinue)) { throw 'servy-cli is required' }
+    if (-not (Get-Command $config.PythonExe -ErrorAction SilentlyContinue)) { throw 'Python is required' }
+    if (-not (Get-Command $config.NpmExe -ErrorAction SilentlyContinue)) { throw 'npm is required' }
+}
+
+Write-Host "Source: $sourceRoot"
+Write-Host "Install: $installRoot"
+Write-Host "Public origin: $($config.PublicOrigin)"
+Write-Host "API: 127.0.0.1:$($config.BackendPort); Caddy: :$($config.ListenPort)"
+Write-Host "Database: $database (preserved on redeploy)"
+if ($DryRun) { Write-Host 'Dry run completed; no files, services, or database were changed.'; exit 0 }
+
+$secrets = Get-Content $secretsPath -Raw | ConvertFrom-Json
+if ([string]$secrets.JwtSecretKey -match '^REPLACE_' -or ([string]$secrets.JwtSecretKey).Length -lt 32) { throw 'Set a unique JwtSecretKey of at least 32 characters' }
+if ([string]$secrets.ReportExportQueueKey -match '^REPLACE_' -or ([string]$secrets.ReportExportQueueKey).Length -lt 16) { throw 'Set a unique ReportExportQueueKey of at least 16 characters' }
+
+New-Item -ItemType Directory -Path $installRoot, (Join-Path $installRoot 'database'), (Join-Path $installRoot 'uploads'), (Join-Path $installRoot 'exports'), $staging, $backup -Force | Out-Null
+if (-not (Test-Path $database)) {
+    & $config.PythonExe -c 'import sqlite3,sys; source=sqlite3.connect(sys.argv[1]); target=sqlite3.connect(sys.argv[2]); source.backup(target); target.close(); source.close()' $databaseSource $database
+    Assert-Exit 'Copy SQLite database consistently'
+}
+Copy-Source $backendSource $backendStage
+Copy-Source $frontendSource $frontendStage
+
+$envLines = @(
+    'APP_ENV=production',
+    'APP_HOST=127.0.0.1',
+    "APP_PORT=$($config.BackendPort)",
+    'DB_DRIVER=sqlite',
+    (Dotenv-Line 'FRONTEND_ORIGIN' ([string]$config.PublicOrigin)),
+    (Dotenv-Line 'JWT_SECRET_KEY' ([string]$secrets.JwtSecretKey)),
+    (Dotenv-Line 'SMTP_HOST' ([string]$secrets.SmtpHost)),
+    "SMTP_PORT=$([int]$secrets.SmtpPort)",
+    (Dotenv-Line 'SMTP_USER' ([string]$secrets.SmtpUser)),
+    (Dotenv-Line 'SMTP_PASS' ([string]$secrets.SmtpPassword)),
+    (Dotenv-Line 'EMAIL_FROM' ([string]$secrets.EmailFrom)),
+    (Dotenv-Line 'REPORT_EXPORT_ROOT' (Join-Path $installRoot 'exports')),
+    (Dotenv-Line 'REPORT_EXPORT_QUEUE_KEY' ([string]$secrets.ReportExportQueueKey))
+)
+Write-Utf8 (Join-Path $backendStage '.env') ($envLines -join "`n")
+
+Push-Location $backendStage
+try {
+    & $config.PythonExe -m venv .venv; Assert-Exit 'Create Python environment'
+    & (Join-Path $backendStage '.venv\Scripts\python.exe') -m pip install -r requirements.txt; Assert-Exit 'Install backend dependencies'
+} finally { Pop-Location }
+Push-Location $frontendStage
+try {
+    & $config.NpmExe ci; Assert-Exit 'Install frontend dependencies'
+    $env:VITE_API_BASE_URL = 'same-origin'
+    try { & $config.NpmExe run build; Assert-Exit 'Build frontend' }
+    finally { Remove-Item Env:VITE_API_BASE_URL -ErrorAction SilentlyContinue }
+} finally { Pop-Location }
+
+$newCaddy = @"
+{
+    admin off
+}
+:$($config.ListenPort) {
+    encode gzip
+    handle /api/* {
+        reverse_proxy 127.0.0.1:$($config.BackendPort)
+    }
+    handle /uploads/* {
+        reverse_proxy 127.0.0.1:$($config.BackendPort)
+    }
+    handle /health {
+        reverse_proxy 127.0.0.1:$($config.BackendPort)
+    }
+    handle {
+        root * "$frontend\dist"
+        try_files {path} /index.html
+        file_server
+    }
+}
+"@
+$candidateCaddy = Join-Path $staging 'Caddyfile'
+Write-Utf8 $candidateCaddy $newCaddy
+& $config.CaddyExe validate --config $candidateCaddy --adapter caddyfile
+Assert-Exit 'Validate Caddy configuration'
+
+$services = @([string]$config.CaddyService, [string]$config.WorkerService, [string]$config.BackendService)
+try {
+    foreach ($name in $services) {
+        $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if ($service -and $service.Status -ne 'Stopped') { Stop-Service -Name $name -Force -ErrorAction Stop }
+    }
+    if (Test-Path $backend) { Move-Item $backend (Join-Path $backup 'backend') }
+    Move-Item $backendStage $backend; $backendMoved = $true
+    if (Test-Path $frontend) { Move-Item $frontend (Join-Path $backup 'frontend') }
+    Move-Item $frontendStage $frontend; $frontendMoved = $true
+    if (Test-Path $caddyfile) { $oldCaddyfile = Get-Content $caddyfile -Raw }
+    Write-Utf8 $caddyfile $newCaddy
+    Copy-Item (Join-Path $here 'run-backend.ps1') (Join-Path $installRoot 'run-backend.ps1') -Force
+    Copy-Item (Join-Path $here 'run-worker.ps1') (Join-Path $installRoot 'run-worker.ps1') -Force
+    Copy-Item (Join-Path $here 'run-caddy.ps1') (Join-Path $installRoot 'run-caddy.ps1') -Force
+    Ensure-Service ([string]$config.BackendService) (Join-Path $installRoot 'run-backend.ps1') "-InstallRoot `"$installRoot`" -Port $($config.BackendPort)"
+    Ensure-Service ([string]$config.WorkerService) (Join-Path $installRoot 'run-worker.ps1') "-InstallRoot `"$installRoot`""
+    Ensure-Service ([string]$config.CaddyService) (Join-Path $installRoot 'run-caddy.ps1') "-InstallRoot `"$installRoot`" -CaddyExe `"$($config.CaddyExe)`""
+    Start-Service -Name $config.BackendService
+    Wait-Health "http://127.0.0.1:$($config.BackendPort)/health"
+    Start-Service -Name $config.WorkerService
+    if ((Get-Service -Name $config.WorkerService).Status -ne 'Running') { throw 'Report worker did not start' }
+    Start-Service -Name $config.CaddyService
+    Wait-Health "http://127.0.0.1:$($config.ListenPort)/api/health"
+    Write-Host "Deployment healthy at $($config.PublicOrigin)" -ForegroundColor Green
+    Write-Host "Backup: $backup"
+} catch {
+    $failure = $_
+    foreach ($name in $services) {
+        $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if ($service -and $service.Status -ne 'Stopped') { Stop-Service -Name $name -Force -ErrorAction SilentlyContinue }
+    }
+    if ($backendMoved) { Remove-Item $backend -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($frontendMoved) { Remove-Item $frontend -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path (Join-Path $backup 'backend')) { Move-Item (Join-Path $backup 'backend') $backend }
+    if (Test-Path (Join-Path $backup 'frontend')) { Move-Item (Join-Path $backup 'frontend') $frontend }
+    if ($null -ne $oldCaddyfile) { Write-Utf8 $caddyfile $oldCaddyfile }
+    elseif (Test-Path $caddyfile) { Remove-Item $caddyfile -Force }
+    foreach ($name in @([string]$config.BackendService, [string]$config.WorkerService, [string]$config.CaddyService)) {
+        if (Get-Service -Name $name -ErrorAction SilentlyContinue) { Start-Service -Name $name -ErrorAction SilentlyContinue }
+    }
+    throw $failure
+} finally {
+    if (Test-Path $staging) { Remove-Item $staging -Recurse -Force -ErrorAction SilentlyContinue }
+}

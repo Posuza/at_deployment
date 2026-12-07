@@ -1,0 +1,14 @@
+{
+  "SourceRoot": "..",
+  "InstallRoot": "C:\\ESS\\ess_ta",
+  "DatabaseSource": "database/guts_ess_final.db",
+  "PublicOrigin": "http://localhost:9092",
+  "ListenPort": 9092,
+  "BackendPort": 8212,
+  "BackendService": "ess-ta-backend",
+  "WorkerService": "ess-ta-report-worker",
+  "CaddyService": "ess-ta-caddy",
+  "CaddyExe": "C:\\Tools\\caddy\\caddy.exe",
+  "PythonExe": "python",
+  "NpmExe": "npm.cmd"
+}
