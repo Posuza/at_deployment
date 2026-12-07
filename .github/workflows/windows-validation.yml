@@ -127,6 +127,39 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Rollback failed' }
           $state = Get-Content $statePath -Raw | ConvertFrom-Json
           if ($state.Current.Version -ne 1 -or $state.Previous.Version -ne 2) { throw 'Expected V1 restored' }
+      - name: Verify automatic recovery after failed update
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'ess-ta-runtime'
+          $statePath = Join-Path $root 'deployment-state.json'
+          $before = (Get-FileHash $statePath).Hash
+          $sentinel = Join-Path $root 'uploads\ci-preserve.txt'
+          Set-Content $sentinel 'persistent test image sentinel'
+          $source = Get-Content deploy.ps1 -Raw
+          $needle = '    Save-DeploymentState @{ Current=$release;'
+          if (!$source.Contains($needle)) { throw 'Missing failure injection anchor' }
+          $modified = $source.Replace($needle, "    throw 'CI injected update failure'" + [Environment]::NewLine + $needle)
+          [IO.File]::WriteAllText((Join-Path $PWD 'deploy.ps1'), $modified)
+          try {
+            $ErrorActionPreference = 'Continue'
+            $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -TestSQLite 2>&1
+            $code = $LASTEXITCODE
+            $output | Out-String | Write-Host
+            $ErrorActionPreference = 'Stop'
+            if ($code -eq 0 -or ($output | Out-String) -notmatch 'CI injected update failure') { throw 'Expected controlled failed update' }
+            if ((Get-FileHash $statePath).Hash -ne $before) { throw 'Failed update modified release state' }
+            if ((Get-Content $sentinel) -ne 'persistent test image sentinel') { throw 'Persistent media changed' }
+            foreach ($name in @('ess-ta-dev-backend','ess-ta-dev-frontend','ess-ta-dev-caddy')) {
+              if ((Get-Service $name).Status -ne 'Running') { throw "Recovery failed: $name" }
+            }
+            foreach ($url in @('http://127.0.0.1:13212/','http://127.0.0.1:18212/health','http://127.0.0.1:19092/api/health','http://127.0.0.1:12022/config/')) {
+              if ((Invoke-WebRequest $url -UseBasicParsing -TimeoutSec 15).StatusCode -ne 200) { throw "Recovery health failed: $url" }
+            }
+          } finally {
+            [IO.File]::WriteAllText((Join-Path $PWD 'deploy.ps1'), $source)
+          }
+          exit 0
       - name: Collect Windows runtime failure diagnostics
         if: failure()
         shell: powershell
