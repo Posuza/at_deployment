@@ -61,7 +61,7 @@ jobs:
       - name: Install isolated Windows dependencies
         shell: powershell
         run: |
-          choco install mysql --version=8.4.8 -y --no-progress
+          choco install mysql -y --no-progress
           if ($LASTEXITCODE -ne 0) { throw 'MySQL installation failed' }
           choco install servy -y --no-progress
           if ($LASTEXITCODE -ne 0) { throw 'Servy installation failed' }
