@@ -8,6 +8,8 @@ Only `deploy.ps1` is tracked as a PowerShell script. Like the reference deployer
 
 Run `deploy.ps1` from the deployment repository. `SourceRoot` in `deploy.config.json` defaults to its parent. With `GitSync: true`, the script clones the configured frontend and backend repositories there if missing, or fetches and fast-forwards clean checkouts on their configured branches. It stops if a checkout has local changes or a different remote. Put `database/guts_ess_final.db` in `SourceRoot` before the first deployment. The Windows server needs PowerShell 5.1, administrator access, Git, Python, Node/npm, `robocopy`, `servy-cli`, and a Caddy executable. Set `CaddyExe` to its actual path. The script does not download prerequisites.
 
+On a new server, clone only the deployment repository first: `git clone https://github.com/Posuza/at_deployment.git C:\ESS\source\at_deployment`. Copy the SQLite database to `C:\ESS\source\database\guts_ess_final.db`, then run the script from `C:\ESS\source\at_deployment`. It will clone the application repositories itself.
+
 The installed layout is:
 
 ```text
@@ -24,7 +26,7 @@ The backend currently **requires SQLite** and resolves its database as `backend/
 
 ## Configure and deploy
 
-1. Edit `deploy.config.json`. The `BackendRepo` and `FrontendRepo` values match this project's GitHub remotes on `main`. Set `InstallRoot`, `CaddyExe`, `PublicOrigin`, and ports for the server. `PublicOrigin` is the exact URL users open, without a trailing slash. Use `http://SERVER_IP:9092` for direct LAN access or the HTTPS origin of an upstream proxy. Both service ports must be free. Set `GitSync` to `false` to deploy an existing local source checkout without Git operations.
+1. Edit `deploy.config.json` on the Windows server only if its defaults need changing. The `BackendRepo` and `FrontendRepo` values match this project's GitHub remotes on `main`. Set `CaddyExe` to the installed Caddy path and choose free ports. `PublicOrigin` may stay `null`: the script asks for the URL users will open and suggests `http://<server-hostname>:9092`. Enter a reachable LAN URL or an HTTPS origin if the server is behind another proxy. The chosen origin is written into the generated backend `.env`. Set `GitSync` to `false` to deploy an existing local source checkout without Git operations.
 2. Copy `deploy.secrets.example.json` to `deploy.secrets.json`. Replace both random secret placeholders. SMTP fields can remain empty if email is unused. `deploy.secrets.json` is gitignored.
 3. From an elevated PowerShell in `at_deployment`, inspect the plan, then deploy:
 
@@ -35,7 +37,7 @@ The backend currently **requires SQLite** and resolves its database as `backend/
 
    If execution policy blocks the script, use `powershell.exe -ExecutionPolicy Bypass -File .\deploy.ps1`.
 
-The script copies source to a staging folder, installs Python and npm dependencies, builds the frontend, validates Caddy, stops existing services, swaps in the new code, and checks `/health` and `/api/health`. On a swap or health failure it restores the previous backend, frontend, and Caddyfile. It keeps the previous code in a dated backup folder after success. Keep your own database and uploads backups separately.
+The script copies source to a staging folder, generates `backend/.env` with the server's `FRONTEND_ORIGIN` and `FRONTEND_URL`, generates `frontend/.env.production` with `VITE_API_BASE_URL=same-origin`, installs Python and npm dependencies, builds the frontend, validates Caddy, stops existing services, swaps in the new code, and checks `/health` and `/api/health`. The backend binds to `127.0.0.1` **on the server**; browsers reach it through Caddy at `PublicOrigin`. On a swap or health failure the script restores the previous backend, frontend, and Caddyfile. It keeps the previous code in a dated backup folder after success. Keep your own database and uploads backups separately.
 
 ## Verify
 

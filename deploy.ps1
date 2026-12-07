@@ -86,7 +86,9 @@ function Wait-Health([string]$url) {
 
 Assert-Path $databaseSource 'SQLite source database'
 if ([int]$config.BackendPort -eq [int]$config.ListenPort) { throw 'BackendPort and ListenPort must differ' }
-if ($config.PublicOrigin -notmatch '^https?://[^/]+$') { throw 'PublicOrigin must be an origin without a trailing slash' }
+if ($config.PublicOrigin -and ($config.PublicOrigin -notmatch '^https?://[^/]+$' -or $config.PublicOrigin -match 'localhost|127\.0\.0\.1')) {
+    throw 'PublicOrigin must be a browser reachable server origin without a trailing slash'
+}
 if ($config.GitSync) {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'Git is required when GitSync is enabled' }
 }
@@ -106,7 +108,7 @@ if (-not $DryRun) {
 
 Write-Host "Source: $sourceRoot"
 Write-Host "Install: $installRoot"
-Write-Host "Public origin: $($config.PublicOrigin)"
+Write-Host "Public origin: $(if ($config.PublicOrigin) { $config.PublicOrigin } else { 'chosen on the Windows server during deployment' })"
 Write-Host "API: 127.0.0.1:$($config.BackendPort); Caddy: :$($config.ListenPort)"
 Write-Host "Database: $database (preserved on redeploy)"
 if ($DryRun) {
@@ -116,6 +118,16 @@ if ($DryRun) {
     }
     Write-Host 'Dry run completed; no files, services, or database were changed.'
     exit 0
+}
+
+if (-not $config.PublicOrigin) {
+    $serverHostName = [System.Net.Dns]::GetHostName()
+    $suggestedOrigin = "http://${serverHostName}:$($config.ListenPort)"
+    $enteredOrigin = Read-Host "Public URL that users open [$suggestedOrigin]"
+    $config.PublicOrigin = if ($enteredOrigin.Trim()) { $enteredOrigin.Trim().TrimEnd('/') } else { $suggestedOrigin }
+}
+if ($config.PublicOrigin -notmatch '^https?://[^/]+$' -or $config.PublicOrigin -match 'localhost|127\.0\.0\.1') {
+    throw 'PublicOrigin must be a browser reachable server origin without a trailing slash'
 }
 
 $secrets = Get-Content $secretsPath -Raw | ConvertFrom-Json
@@ -142,6 +154,7 @@ $envLines = @(
     "APP_PORT=$($config.BackendPort)",
     'DB_DRIVER=sqlite',
     (Dotenv-Line 'FRONTEND_ORIGIN' ([string]$config.PublicOrigin)),
+    (Dotenv-Line 'FRONTEND_URL' ([string]$config.PublicOrigin)),
     (Dotenv-Line 'JWT_SECRET_KEY' ([string]$secrets.JwtSecretKey)),
     (Dotenv-Line 'SMTP_HOST' ([string]$secrets.SmtpHost)),
     "SMTP_PORT=$([int]$secrets.SmtpPort)",
@@ -152,6 +165,7 @@ $envLines = @(
     (Dotenv-Line 'REPORT_EXPORT_QUEUE_KEY' ([string]$secrets.ReportExportQueueKey))
 )
 Write-Utf8 (Join-Path $backendStage '.env') ($envLines -join "`n")
+Write-Utf8 (Join-Path $frontendStage '.env.production') "VITE_API_BASE_URL=same-origin`n"
 
 Push-Location $backendStage
 try {
@@ -161,9 +175,13 @@ try {
 Push-Location $frontendStage
 try {
     & $config.NpmExe ci; Assert-Exit 'Install frontend dependencies'
+    $previousApiBase = [Environment]::GetEnvironmentVariable('VITE_API_BASE_URL', 'Process')
     $env:VITE_API_BASE_URL = 'same-origin'
     try { & $config.NpmExe run build; Assert-Exit 'Build frontend' }
-    finally { Remove-Item Env:VITE_API_BASE_URL -ErrorAction SilentlyContinue }
+    finally {
+        if ($null -eq $previousApiBase) { Remove-Item Env:VITE_API_BASE_URL -ErrorAction SilentlyContinue }
+        else { $env:VITE_API_BASE_URL = $previousApiBase }
+    }
 } finally { Pop-Location }
 
 $newCaddy = @"

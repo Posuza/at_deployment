@@ -7,7 +7,7 @@
   "GitSync": true,
   "InstallRoot": "C:\\ESS\\ess_ta",
   "DatabaseSource": "database/guts_ess_final.db",
-  "PublicOrigin": "http://localhost:9092",
+  "PublicOrigin": null,
   "ListenPort": 9092,
   "BackendPort": 8212,
   "BackendService": "ess-ta-backend",
