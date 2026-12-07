@@ -222,7 +222,7 @@ jobs:
           $p = Get-Content deploy.config.json -Raw | ConvertFrom-Json
           $p.InstallRoot = 'D:\ESS\ess_ta'
           $p.MediaStoragePath = Join-Path $p.InstallRoot 'ci-images'
-          $p.FrontendPublicUrl = 'http://localhost:9092'
+          $p.FrontendPublicUrl = 'http://attendance-prod-ci.invalid:9092'
           $p | ConvertTo-Json -Depth 10 | Set-Content deploy.config.json -Encoding UTF8
           $prod = Get-Content deploy.development.secrets.json -Raw | ConvertFrom-Json
           $db = @{host='127.0.0.1';port=13306;name='ess_ta_prod';user='ci_prod';password='ci-only-prod-password'}
