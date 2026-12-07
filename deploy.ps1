@@ -1,17 +1,62 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
-param([switch]$DryRun)
+param([switch]$DryRun, [switch]$Status,
+    [ValidateSet('Deploy','Frontend','Backend','Worker','Caddy')][string]$Mode = 'Deploy')
 
 $ErrorActionPreference = 'Stop'
+# Service modes never execute deployment or read deployment credentials.
+if ($Mode -ne 'Deploy') {
+    $runtime = Get-Content (Join-Path $PSScriptRoot 'runtime.config.json') -Raw | ConvertFrom-Json
+    $InstallRoot = $PSScriptRoot
+    $NodeExe = [string]$runtime.NodeExe
+    $CaddyExe = Join-Path $InstallRoot 'caddy\caddy.exe'
+    switch ($Mode) {
+    Frontend {
+        $Port = [int]$runtime.FrontendPort
+        $ErrorActionPreference = 'Stop'
+        Set-Location (Join-Path $InstallRoot 'frontend')
+        $logs = Join-Path $InstallRoot 'logs\frontend'
+        New-Item -ItemType Directory -Path $logs -Force | Out-Null
+        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+        $process = Start-Process -FilePath $NodeExe -ArgumentList @('serve-frontend.cjs', "$Port") -WorkingDirectory (Get-Location).Path -RedirectStandardOutput (Join-Path $logs "stdout-$stamp.log") -RedirectStandardError (Join-Path $logs "stderr-$stamp.log") -NoNewWindow -PassThru -Wait
+        exit $process.ExitCode
+    }
+    Backend {
+        $Port = [int]$runtime.BackendPort
+        $ErrorActionPreference = 'Stop'
+        Set-Location (Join-Path $InstallRoot 'backend')
+        $python = Join-Path $InstallRoot 'backend\.venv\Scripts\python.exe'
+        & $python -m uvicorn app.main:app --host 127.0.0.1 --port $Port --no-use-colors
+        exit $LASTEXITCODE
+    }
+    Worker {
+        $ErrorActionPreference = 'Stop'
+        Set-Location (Join-Path $InstallRoot 'backend')
+        $python = Join-Path $InstallRoot 'backend\.venv\Scripts\python.exe'
+        & $python -m app.workers.patrol_report_export_worker
+        exit $LASTEXITCODE
+    }
+    Caddy {
+        $ErrorActionPreference = 'Stop'
+        Set-Location $InstallRoot
+        & $CaddyExe run --config (Join-Path $InstallRoot 'Caddyfile') --adapter caddyfile
+        exit $LASTEXITCODE
+    }
+    }
+    exit 1
+}
+
 $here = $PSScriptRoot
 $configPath = Join-Path $here 'deploy.config.json'
 $secretsPath = Join-Path $here 'deploy.secrets.json'
 $config = Get-Content $configPath -Raw | ConvertFrom-Json
 $sourceRoot = Split-Path $here -Parent
 $installRoot = [IO.Path]::GetFullPath($config.InstallRoot)
+if ([IO.Path]::GetFullPath($PSCommandPath) -eq (Join-Path $installRoot 'deploy.ps1')) { throw 'Run deployment from the source deployment directory' }
 $environmentName = ([string]$config.Environment).Trim().ToLowerInvariant()
 if ($environmentName -notin @('production', 'development')) { throw 'Environment must be production or development' }
 $servicePrefix = if ($environmentName -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
+$frontendService = "$servicePrefix-frontend"
 $backendService = "$servicePrefix-backend"
 $workerService = "$servicePrefix-report-worker"
 $caddyService = "$servicePrefix-caddy"
@@ -79,6 +124,7 @@ function Ensure-Service([string]$name, [string]$script, [string]$arguments) {
     & servy-cli install --name="$name" --path="$powerShell" --params="$parameters"
     Assert-Exit "Install service $name"
     if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { throw "Service $name was not registered" }
+    $script:createdServices += $name
 }
 function Initialize-MediaStorage {
     if ($mediaStorage -eq $uploadsAlias -or $mediaStorage.StartsWith($uploadsAlias + '\', [StringComparison]::OrdinalIgnoreCase) -or $uploadsAlias.StartsWith($mediaStorage + '\', [StringComparison]::OrdinalIgnoreCase)) {
@@ -119,11 +165,18 @@ function Wait-Health([string]$url) {
     throw "Health check failed: $url"
 }
 
-$ports = @([int]$config.BackendPort, [int]$config.CaddyPort, [int]$config.CaddyAdminPort)
-if (@($ports | Where-Object { $_ -lt 1 -or $_ -gt 65535 }).Count -gt 0 -or @($ports | Select-Object -Unique).Count -ne 3) { throw 'BackendPort, CaddyPort and CaddyAdminPort must be valid and distinct' }
+$ports = @([int]$config.FrontendPort, [int]$config.BackendPort, [int]$config.CaddyPort, [int]$config.CaddyAdminPort)
+if (@($ports | Where-Object { $_ -lt 1 -or $_ -gt 65535 }).Count -gt 0 -or @($ports | Select-Object -Unique).Count -ne 4) { throw 'FrontendPort, BackendPort, CaddyPort and CaddyAdminPort must be valid and distinct' }
+if ($Status) {
+    Get-Service -Name @($frontendService,$backendService,$workerService,$caddyService) -ErrorAction SilentlyContinue
+    foreach ($url in @("http://127.0.0.1:$($config.FrontendPort)/", "http://127.0.0.1:$($config.BackendPort)/health", "http://127.0.0.1:$($config.CaddyPort)/api/health", "http://127.0.0.1:$($config.CaddyPort)/", "http://127.0.0.1:$($config.CaddyAdminPort)/config/")) {
+        try { Write-Host "$url : $((Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 5).StatusCode)" } catch { Write-Warning "$url : unavailable" }
+    }
+    return
+}
 if ($config.ApiPrefix -ne '/api') { throw 'Attendance backend requires ApiPrefix /api' }
-if ($config.PublicOrigin -and ($config.PublicOrigin -notmatch '^https?://[^/]+$' -or $config.PublicOrigin -match 'localhost|127\.0\.0\.1')) {
-    throw 'PublicOrigin must be a browser reachable server origin without a trailing slash'
+if ($config.FrontendPublicUrl -and ($config.FrontendPublicUrl -notmatch '^https?://[^/]+$' -or $config.FrontendPublicUrl -match 'localhost|127\.0\.0\.1')) {
+    throw 'FrontendPublicUrl must be a browser reachable server origin without a trailing slash'
 }
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'Git is required' }
 if (-not $DryRun) {
@@ -135,12 +188,20 @@ if (-not $DryRun) {
     if (-not $npmCommand) { throw 'npm is required' }
     $pythonExe = $pythonCommand.Source
     $npmExe = $npmCommand.Source
+    $nodeExe = (Get-Command node.exe -ErrorAction Stop).Source
+    $existingServices = @(Get-Service -Name @($frontendService,$backendService,$workerService,$caddyService) -ErrorAction SilentlyContinue)
+    $legacyRunners = @('run-frontend.ps1','run-backend.ps1','run-worker.ps1','run-caddy.ps1')
+    if ($existingServices.Count -gt 0 -and ((-not (Test-Path (Join-Path $installRoot 'runtime.config.json'))) -or @($legacyRunners | Where-Object { Test-Path (Join-Path $installRoot $_) }).Count -gt 0)) {
+        throw 'Legacy service registrations detected. Back up data and unregister the old ESS TA services using Servy before switching to the unified installer. Do not delete application or image directories.'
+    }
+
 }
 
 Write-Host "Source: $sourceRoot"
 Write-Host "Install: $installRoot"
 Write-Host "Image storage: $mediaStorage (via $uploadsAlias)"
-Write-Host "Public origin: $(if ($config.PublicOrigin) { $config.PublicOrigin } else { 'chosen on the Windows server during deployment' })"
+Write-Host "Public origin: $(if ($config.FrontendPublicUrl) { $config.FrontendPublicUrl } else { 'chosen on the Windows server during deployment' })"
+Write-Host "Frontend: 127.0.0.1:$($config.FrontendPort)"
 Write-Host "API: 127.0.0.1:$($config.BackendPort); Caddy: :$($config.CaddyPort); Admin: 127.0.0.1:$($config.CaddyAdminPort)"
 Write-Host 'Database: external MySQL service (connection read from deploy.secrets.json)'
 if ($DryRun) {
@@ -150,14 +211,14 @@ if ($DryRun) {
     exit 0
 }
 
-if (-not $config.PublicOrigin) {
+if (-not $config.FrontendPublicUrl) {
     $serverHostName = [System.Net.Dns]::GetHostName()
     $suggestedOrigin = "http://${serverHostName}:$($config.CaddyPort)"
     $enteredOrigin = Read-Host "Public URL that users open [$suggestedOrigin]"
-    $config.PublicOrigin = if ($enteredOrigin.Trim()) { $enteredOrigin.Trim().TrimEnd('/') } else { $suggestedOrigin }
+    $config.FrontendPublicUrl = if ($enteredOrigin.Trim()) { $enteredOrigin.Trim().TrimEnd('/') } else { $suggestedOrigin }
 }
-if ($config.PublicOrigin -notmatch '^https?://[^/]+$' -or $config.PublicOrigin -match 'localhost|127\.0\.0\.1') {
-    throw 'PublicOrigin must be a browser reachable server origin without a trailing slash'
+if ($config.FrontendPublicUrl -notmatch '^https?://[^/]+$' -or $config.FrontendPublicUrl -match 'localhost|127\.0\.0\.1') {
+    throw 'FrontendPublicUrl must be a browser reachable server origin without a trailing slash'
 }
 
 $secrets = Get-Content $secretsPath -Raw | ConvertFrom-Json
@@ -192,8 +253,8 @@ $envLines = @(
     (Dotenv-Line 'DB_NAME' ([string]$secrets.db.name)),
     (Dotenv-Line 'DB_USER' ([string]$secrets.db.user)),
     (Dotenv-Line 'DB_PASSWORD' ([string]$secrets.db.password)),
-    (Dotenv-Line 'FRONTEND_ORIGIN' ([string]$config.PublicOrigin)),
-    (Dotenv-Line 'FRONTEND_URL' ([string]$config.PublicOrigin)),
+    (Dotenv-Line 'FRONTEND_ORIGIN' ([string]$config.FrontendPublicUrl)),
+    (Dotenv-Line 'FRONTEND_URL' ([string]$config.FrontendPublicUrl)),
     (Dotenv-Line 'JWT_SECRET_KEY' ([string]$secrets.JwtSecretKey)),
     (Dotenv-Line 'SMTP_HOST' ([string]$secrets.SmtpHost)),
     "SMTP_PORT=$([int]$secrets.SmtpPort)",
@@ -227,6 +288,30 @@ try {
     }
 } finally { Pop-Location }
 
+Write-Utf8 (Join-Path $frontendStage 'serve-frontend.cjs') @'
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const root = fs.realpathSync(path.join(__dirname, 'dist'));
+const port = Number(process.argv[2]);
+const mime = {'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.json':'application/json','.svg':'image/svg+xml','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.ico':'image/x-icon','.woff':'font/woff','.woff2':'font/woff2','.ttf':'font/ttf','.wasm':'application/wasm'};
+http.createServer((req,res) => {
+  if (!['GET','HEAD'].includes(req.method)) {res.writeHead(405); return res.end();}
+  let pathname;
+  try {pathname = decodeURIComponent(new URL(req.url,'http://localhost').pathname);} catch {res.writeHead(400); return res.end();}
+  if (pathname.includes('\\') || pathname.includes('\0') || pathname.split('/').some(s=>s.startsWith('.') && s !== '')) {res.writeHead(403); return res.end();}
+  let file = path.resolve(root, '.' + pathname);
+  const inside = p => p === root || p.startsWith(root + path.sep);
+  if (!inside(file)) {res.writeHead(403); return res.end();}
+  try {if (!fs.statSync(file).isFile()) throw Error();} catch {
+    if (path.extname(pathname) || pathname.startsWith('/assets/')) {res.writeHead(404); return res.end();}
+    file = path.join(root,'index.html');
+  }
+  try {file = fs.realpathSync(file); if (!inside(file)) {res.writeHead(403); return res.end();} const st=fs.statSync(file); res.writeHead(200,{'Content-Type':mime[path.extname(file).toLowerCase()]||'application/octet-stream','Content-Length':st.size,'Cache-Control':'no-cache','X-Content-Type-Options':'nosniff'}); if(req.method==='HEAD') return res.end(); const stream=fs.createReadStream(file); stream.on('error',()=>res.destroy()); stream.pipe(res);} catch {res.writeHead(404);res.end();}
+}).listen(port,'127.0.0.1',()=>console.log('ESS frontend listening on '+port));
+'@
+Assert-Path (Join-Path $frontendStage 'dist\index.html') 'Frontend build'
+
 $newCaddy = @"
 {
     admin 127.0.0.1:$($config.CaddyAdminPort)
@@ -243,9 +328,7 @@ $newCaddy = @"
         reverse_proxy 127.0.0.1:$($config.BackendPort)
     }
     handle {
-        root * "$frontend\dist"
-        try_files {path} /index.html
-        file_server
+        reverse_proxy 127.0.0.1:$($config.FrontendPort)
     }
 }
 "@
@@ -254,9 +337,18 @@ Write-Utf8 $candidateCaddy $newCaddy
 & $caddyExe validate --config $candidateCaddy --adapter caddyfile
 Assert-Exit 'Validate Caddy configuration'
 
-$services = @([string]$caddyService, [string]$workerService, [string]$backendService)
+$services = @([string]$caddyService, [string]$frontendService, [string]$workerService, [string]$backendService)
+$runnerNames = @('deploy.ps1','runtime.config.json')
+$runningBefore = @($services | Where-Object { (Get-Service -Name $_ -ErrorAction SilentlyContinue).Status -eq 'Running' })
+$createdServices = @()
+$swapStarted = $false
 try {
     if (Test-Path $caddyfile) { $oldCaddyfile = Get-Content $caddyfile -Raw }
+    foreach ($runner in $runnerNames) {
+        $runnerPath = Join-Path $installRoot $runner
+        if (Test-Path $runnerPath) { Copy-Item $runnerPath (Join-Path $backup $runner) }
+    }
+    $swapStarted = $true
     foreach ($name in $services) {
         $service = Get-Service -Name $name -ErrorAction SilentlyContinue
         if ($service -and $service.Status -ne 'Stopped') { Stop-Service -Name $name -Force -ErrorAction Stop }
@@ -268,45 +360,38 @@ try {
     Move-Item $backendStage $backend; $backendMoved = $true
     if (Test-Path $frontend) { Move-Item $frontend (Join-Path $backup 'frontend') }
     Move-Item $frontendStage $frontend; $frontendMoved = $true
+    Remove-Item (Join-Path $backend '.venv') -Recurse -Force
+    Push-Location $backend
+    try {
+        & $pythonExe -m venv .venv; Assert-Exit 'Create final Python environment'
+        & (Join-Path $backend '.venv\Scripts\python.exe') -m pip install -r requirements.txt; Assert-Exit 'Install final backend dependencies'
+    } finally { Pop-Location }
     Write-Utf8 $caddyfile $newCaddy
-    # Servy runners are generated in the install directory, as in the reference deployer.
-    Write-Utf8 (Join-Path $installRoot 'run-backend.ps1') @'
-param([Parameter(Mandatory=$true)][string]$InstallRoot, [Parameter(Mandatory=$true)][int]$Port)
-$ErrorActionPreference = 'Stop'
-Set-Location (Join-Path $InstallRoot 'backend')
-$python = Join-Path $InstallRoot 'backend\.venv\Scripts\python.exe'
-& $python -m uvicorn app.main:app --host 127.0.0.1 --port $Port --no-use-colors
-exit $LASTEXITCODE
-'@
-    Write-Utf8 (Join-Path $installRoot 'run-worker.ps1') @'
-param([Parameter(Mandatory=$true)][string]$InstallRoot)
-$ErrorActionPreference = 'Stop'
-Set-Location (Join-Path $InstallRoot 'backend')
-$python = Join-Path $InstallRoot 'backend\.venv\Scripts\python.exe'
-& $python -m app.workers.patrol_report_export_worker
-exit $LASTEXITCODE
-'@
-    Write-Utf8 (Join-Path $installRoot 'run-caddy.ps1') @'
-param([Parameter(Mandatory=$true)][string]$InstallRoot, [Parameter(Mandatory=$true)][string]$CaddyExe)
-$ErrorActionPreference = 'Stop'
-Set-Location $InstallRoot
-& $CaddyExe run --config (Join-Path $InstallRoot 'Caddyfile') --adapter caddyfile
-exit $LASTEXITCODE
-'@
-    Ensure-Service ([string]$backendService) (Join-Path $installRoot 'run-backend.ps1') "-InstallRoot `"$installRoot`" -Port $($config.BackendPort)"
-    Ensure-Service ([string]$workerService) (Join-Path $installRoot 'run-worker.ps1') "-InstallRoot `"$installRoot`""
-    Ensure-Service ([string]$caddyService) (Join-Path $installRoot 'run-caddy.ps1') "-InstallRoot `"$installRoot`" -CaddyExe `"$($caddyExe)`""
+    # Install a stable copy of this one script; no source checkout is required at service startup.
+    $installedScript = Join-Path $installRoot 'deploy.ps1'
+    if ([IO.Path]::GetFullPath($PSCommandPath) -eq [IO.Path]::GetFullPath($installedScript)) { throw 'Run deployment from the source deployment directory, not the installed service script' }
+    Copy-Item -LiteralPath $PSCommandPath -Destination $installedScript -Force
+    $runtimeConfig = @{ FrontendPort = [int]$config.FrontendPort; BackendPort = [int]$config.BackendPort; NodeExe = $nodeExe }
+    Write-Utf8 (Join-Path $installRoot 'runtime.config.json') ($runtimeConfig | ConvertTo-Json)
+    Ensure-Service $frontendService $installedScript '-Mode Frontend'
+    Ensure-Service $backendService $installedScript '-Mode Backend'
+    Ensure-Service $workerService $installedScript '-Mode Worker'
+    Ensure-Service $caddyService $installedScript '-Mode Caddy'
     Start-Service -Name $backendService
     Wait-Health "http://127.0.0.1:$($config.BackendPort)/health"
     Start-Service -Name $workerService
     if ((Get-Service -Name $workerService).Status -ne 'Running') { throw 'Report worker did not start' }
+    Start-Service -Name $frontendService
+    Wait-Health "http://127.0.0.1:$($config.FrontendPort)/"
     Start-Service -Name $caddyService
     Wait-Health "http://127.0.0.1:$($config.CaddyPort)$($config.ApiPrefix)/health"
     Wait-Health "http://127.0.0.1:$($config.CaddyPort)/"
-    Write-Host "Deployment healthy at $($config.PublicOrigin)" -ForegroundColor Green
+    Wait-Health "http://127.0.0.1:$($config.CaddyAdminPort)/config/"
+    Write-Host "Deployment healthy at $($config.FrontendPublicUrl)" -ForegroundColor Green
     Write-Host "Backup: $backup"
 } catch {
     $failure = $_
+    if (-not $swapStarted) { throw $failure }
     foreach ($name in $services) {
         $service = Get-Service -Name $name -ErrorAction SilentlyContinue
         if ($service -and $service.Status -ne 'Stopped') { Stop-Service -Name $name -Force -ErrorAction SilentlyContinue }
@@ -317,8 +402,15 @@ exit $LASTEXITCODE
     if (Test-Path (Join-Path $backup 'frontend')) { Move-Item (Join-Path $backup 'frontend') $frontend }
     if ($null -ne $oldCaddyfile) { Write-Utf8 $caddyfile $oldCaddyfile }
     elseif (Test-Path $caddyfile) { Remove-Item $caddyfile -Force }
-    foreach ($name in @([string]$backendService, [string]$workerService, [string]$caddyService)) {
-        if (Get-Service -Name $name -ErrorAction SilentlyContinue) { Start-Service -Name $name -ErrorAction SilentlyContinue }
+    foreach ($runner in $runnerNames) {
+        $saved = Join-Path $backup $runner
+        $target = Join-Path $installRoot $runner
+        if (Test-Path $saved) { Copy-Item $saved $target -Force }
+        elseif (Test-Path $target) { Remove-Item $target -Force }
+    }
+    foreach ($name in $createdServices) { & sc.exe delete $name | Out-Null }
+    foreach ($name in @($backendService,$workerService,$frontendService,$caddyService)) {
+        if ($runningBefore -contains $name) { Start-Service -Name $name -ErrorAction SilentlyContinue }
     }
     throw $failure
 } finally {
