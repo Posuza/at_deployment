@@ -1,11 +1,15 @@
 {
   "Environment": "production",
-  "BackendRepo": "https://github.com/Posuza/ESS_AT_BACKEND.git",
-  "BackendBranch": "main",
   "FrontendRepo": "https://github.com/Posuza/ESS_AT_FRONTEND.git",
   "FrontendBranch": "main",
-  "InstallRoot": "C:\\ESS\\ess_ta",
-  "PublicOrigin": null,
+  "BackendRepo": "https://github.com/Posuza/ESS_AT_BACKEND.git",
+  "BackendBranch": "main",
+  "FrontendPort": 3212,
+  "BackendPort": 8212,
   "CaddyPort": 9092,
-  "BackendPort": 8212
+  "CaddyAdminPort": 2022,
+  "ApiPrefix": "/api",
+  "FrontendPublicUrl": null,
+  "MediaStoragePath": "C:\\ESS\\ess_ta\\at_image",
+  "InstallRoot": "C:\\ESS\\ess_ta"
 }

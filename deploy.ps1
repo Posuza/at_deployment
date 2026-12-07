@@ -16,6 +16,8 @@ $backendService = "$servicePrefix-backend"
 $workerService = "$servicePrefix-report-worker"
 $caddyService = "$servicePrefix-caddy"
 $caddyExe = Join-Path $installRoot 'caddy\caddy.exe'
+$mediaStorage = [IO.Path]::GetFullPath([string]$config.MediaStoragePath).TrimEnd('\')
+$uploadsAlias = Join-Path $installRoot 'uploads'
 $backendSource = Join-Path $sourceRoot 'backend'
 $frontendSource = Join-Path $sourceRoot 'frontend'
 $backend = Join-Path $installRoot 'backend'
@@ -38,7 +40,7 @@ function Assert-Exit([string]$label) {
 }
 function Copy-Source([string]$source, [string]$destination) {
     New-Item -ItemType Directory -Path $destination -Force | Out-Null
-    & robocopy.exe $source $destination /E /NFL /NDL /NJH /NJS /NP /XD .git .venv node_modules dist __pycache__ /XF .env .env.* *.pyc
+    & robocopy.exe $source $destination /E /NFL /NDL /NJH /NJS /NP /XJ /XD .git .venv node_modules dist __pycache__ uploads at_image exports /XF .env .env.* *.pyc *.db *.sqlite *.sqlite3 *.db-wal *.db-shm
     if ($LASTEXITCODE -gt 7) { throw "Could not copy $source (robocopy exit $LASTEXITCODE)" }
 }
 function Dotenv-Line([string]$key, [string]$value) {
@@ -78,6 +80,34 @@ function Ensure-Service([string]$name, [string]$script, [string]$arguments) {
     Assert-Exit "Install service $name"
     if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { throw "Service $name was not registered" }
 }
+function Initialize-MediaStorage {
+    if ($mediaStorage -eq $uploadsAlias -or $mediaStorage.StartsWith($uploadsAlias + '\', [StringComparison]::OrdinalIgnoreCase) -or $uploadsAlias.StartsWith($mediaStorage + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'MediaStoragePath must be separate from the uploads alias'
+    }
+    foreach ($reserved in @($backend, $frontend, (Join-Path $installRoot 'exports'), (Join-Path $installRoot 'caddy'))) {
+        if ($mediaStorage -eq $reserved -or $mediaStorage.StartsWith($reserved + '\', [StringComparison]::OrdinalIgnoreCase)) { throw "MediaStoragePath overlaps $reserved" }
+    }
+    $existing = Get-Item -LiteralPath $uploadsAlias -Force -ErrorAction SilentlyContinue
+    if ($existing -and ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        $target = [string](@($existing.Target)[0])
+        if (-not $target -or [IO.Path]::GetFullPath($target).TrimEnd('\') -ne $mediaStorage) { throw 'Existing uploads junction points to a different directory; inspect manually' }
+        Assert-Path $mediaStorage 'Persistent image storage'
+        return
+    }
+    if ($existing -and -not $existing.PSIsContainer) { throw 'Uploads path is not a directory' }
+    if ($existing) {
+        if (Test-Path -LiteralPath $mediaStorage) { throw 'Both uploads and at_image exist; reconcile existing files manually before deployment' }
+        New-Item -ItemType Directory -Path (Split-Path $mediaStorage -Parent) -Force | Out-Null
+        # Same-volume rename only; never copy/delete attendance images automatically.
+        if ([IO.Path]::GetPathRoot($uploadsAlias) -ne [IO.Path]::GetPathRoot($mediaStorage)) { throw 'Existing uploads migration across drives requires manual copy and verification' }
+        [IO.Directory]::Move($uploadsAlias, $mediaStorage)
+        try { New-Item -ItemType Junction -Path $uploadsAlias -Target $mediaStorage -ErrorAction Stop | Out-Null }
+        catch { if (-not (Test-Path -LiteralPath $uploadsAlias)) { [IO.Directory]::Move($mediaStorage, $uploadsAlias) }; throw }
+    } else {
+        New-Item -ItemType Directory -Path $mediaStorage -Force | Out-Null
+        New-Item -ItemType Junction -Path $uploadsAlias -Target $mediaStorage -ErrorAction Stop | Out-Null
+    }
+}
 function Wait-Health([string]$url) {
     for ($attempt = 0; $attempt -lt 20; $attempt++) {
         try {
@@ -89,7 +119,9 @@ function Wait-Health([string]$url) {
     throw "Health check failed: $url"
 }
 
-if ([int]$config.BackendPort -eq [int]$config.CaddyPort) { throw 'BackendPort and CaddyPort must differ' }
+$ports = @([int]$config.BackendPort, [int]$config.CaddyPort, [int]$config.CaddyAdminPort)
+if (@($ports | Where-Object { $_ -lt 1 -or $_ -gt 65535 }).Count -gt 0 -or @($ports | Select-Object -Unique).Count -ne 3) { throw 'BackendPort, CaddyPort and CaddyAdminPort must be valid and distinct' }
+if ($config.ApiPrefix -ne '/api') { throw 'Attendance backend requires ApiPrefix /api' }
 if ($config.PublicOrigin -and ($config.PublicOrigin -notmatch '^https?://[^/]+$' -or $config.PublicOrigin -match 'localhost|127\.0\.0\.1')) {
     throw 'PublicOrigin must be a browser reachable server origin without a trailing slash'
 }
@@ -107,8 +139,9 @@ if (-not $DryRun) {
 
 Write-Host "Source: $sourceRoot"
 Write-Host "Install: $installRoot"
+Write-Host "Image storage: $mediaStorage (via $uploadsAlias)"
 Write-Host "Public origin: $(if ($config.PublicOrigin) { $config.PublicOrigin } else { 'chosen on the Windows server during deployment' })"
-Write-Host "API: 127.0.0.1:$($config.BackendPort); Caddy: :$($config.CaddyPort)"
+Write-Host "API: 127.0.0.1:$($config.BackendPort); Caddy: :$($config.CaddyPort); Admin: 127.0.0.1:$($config.CaddyAdminPort)"
 Write-Host 'Database: external MySQL service (connection read from deploy.secrets.json)'
 if ($DryRun) {
     Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource
@@ -138,7 +171,7 @@ Sync-Repository ([string]$config.FrontendRepo) ([string]$config.FrontendBranch) 
 Assert-Path (Join-Path $backendSource 'requirements.txt') 'Python requirements'
 Assert-Path (Join-Path $frontendSource 'package-lock.json') 'npm lockfile'
 
-New-Item -ItemType Directory -Path $installRoot, (Join-Path $installRoot 'caddy'), (Join-Path $installRoot 'uploads'), (Join-Path $installRoot 'exports'), $staging, $backup -Force | Out-Null
+New-Item -ItemType Directory -Path $installRoot, (Join-Path $installRoot 'caddy'), (Join-Path $installRoot 'exports'), $staging, $backup -Force | Out-Null
 if (-not (Test-Path $caddyExe)) {
     if (-not [Environment]::Is64BitOperatingSystem) { throw 'Automatic Caddy download requires 64-bit Windows' }
     Invoke-WebRequest -Uri 'https://caddyserver.com/api/download?os=windows&arch=amd64' -OutFile $caddyExe -UseBasicParsing
@@ -149,7 +182,7 @@ Copy-Source $backendSource $backendStage
 Copy-Source $frontendSource $frontendStage
 
 $envLines = @(
-    'APP_ENV=production',
+    "APP_ENV=$environmentName",
     'APP_HOST=127.0.0.1',
     "APP_PORT=$($config.BackendPort)",
     'DB_DRIVER=mysql',
@@ -196,11 +229,11 @@ try {
 
 $newCaddy = @"
 {
-    admin off
+    admin 127.0.0.1:$($config.CaddyAdminPort)
 }
 :$($config.CaddyPort) {
     encode gzip
-    handle /api/* {
+    handle $($config.ApiPrefix)/* {
         reverse_proxy 127.0.0.1:$($config.BackendPort)
     }
     handle /uploads/* {
@@ -223,15 +256,18 @@ Assert-Exit 'Validate Caddy configuration'
 
 $services = @([string]$caddyService, [string]$workerService, [string]$backendService)
 try {
+    if (Test-Path $caddyfile) { $oldCaddyfile = Get-Content $caddyfile -Raw }
     foreach ($name in $services) {
         $service = Get-Service -Name $name -ErrorAction SilentlyContinue
         if ($service -and $service.Status -ne 'Stopped') { Stop-Service -Name $name -Force -ErrorAction Stop }
     }
+    $legacyUploads = Join-Path $backend 'uploads'
+    if ((Test-Path $legacyUploads) -and @(Get-ChildItem -LiteralPath $legacyUploads -Force).Count -gt 0) { throw 'Legacy backend/uploads contains files; reconcile them into persistent storage before deployment' }
+    Initialize-MediaStorage
     if (Test-Path $backend) { Move-Item $backend (Join-Path $backup 'backend') }
     Move-Item $backendStage $backend; $backendMoved = $true
     if (Test-Path $frontend) { Move-Item $frontend (Join-Path $backup 'frontend') }
     Move-Item $frontendStage $frontend; $frontendMoved = $true
-    if (Test-Path $caddyfile) { $oldCaddyfile = Get-Content $caddyfile -Raw }
     Write-Utf8 $caddyfile $newCaddy
     # Servy runners are generated in the install directory, as in the reference deployer.
     Write-Utf8 (Join-Path $installRoot 'run-backend.ps1') @'
@@ -265,7 +301,8 @@ exit $LASTEXITCODE
     Start-Service -Name $workerService
     if ((Get-Service -Name $workerService).Status -ne 'Running') { throw 'Report worker did not start' }
     Start-Service -Name $caddyService
-    Wait-Health "http://127.0.0.1:$($config.CaddyPort)/api/health"
+    Wait-Health "http://127.0.0.1:$($config.CaddyPort)$($config.ApiPrefix)/health"
+    Wait-Health "http://127.0.0.1:$($config.CaddyPort)/"
     Write-Host "Deployment healthy at $($config.PublicOrigin)" -ForegroundColor Green
     Write-Host "Backup: $backup"
 } catch {
