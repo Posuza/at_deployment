@@ -7,7 +7,7 @@ $here = $PSScriptRoot
 $configPath = Join-Path $here 'deploy.config.json'
 $secretsPath = Join-Path $here 'deploy.secrets.json'
 $config = Get-Content $configPath -Raw | ConvertFrom-Json
-$sourceRoot = [IO.Path]::GetFullPath((Join-Path $here $config.SourceRoot))
+$sourceRoot = Split-Path $here -Parent
 $installRoot = [IO.Path]::GetFullPath($config.InstallRoot)
 $backendSource = Join-Path $sourceRoot 'backend'
 $frontendSource = Join-Path $sourceRoot 'frontend'
@@ -102,8 +102,12 @@ if (-not $DryRun) {
     Assert-Path $secretsPath 'Deployment secrets'
     Assert-Path $config.CaddyExe 'Caddy executable'
     if (-not (Get-Command servy-cli -ErrorAction SilentlyContinue)) { throw 'servy-cli is required' }
-    if (-not (Get-Command $config.PythonExe -ErrorAction SilentlyContinue)) { throw 'Python is required' }
-    if (-not (Get-Command $config.NpmExe -ErrorAction SilentlyContinue)) { throw 'npm is required' }
+    $pythonCommand = Get-Command python -ErrorAction SilentlyContinue
+    $npmCommand = Get-Command npm.cmd -ErrorAction SilentlyContinue
+    if (-not $pythonCommand) { throw 'Python is required' }
+    if (-not $npmCommand) { throw 'npm is required' }
+    $pythonExe = $pythonCommand.Source
+    $npmExe = $npmCommand.Source
 }
 
 Write-Host "Source: $sourceRoot"
@@ -142,7 +146,7 @@ Assert-Path (Join-Path $frontendSource 'package-lock.json') 'npm lockfile'
 
 New-Item -ItemType Directory -Path $installRoot, (Join-Path $installRoot 'database'), (Join-Path $installRoot 'uploads'), (Join-Path $installRoot 'exports'), $staging, $backup -Force | Out-Null
 if (-not (Test-Path $database)) {
-    & $config.PythonExe -c 'import sqlite3,sys; source=sqlite3.connect(sys.argv[1]); target=sqlite3.connect(sys.argv[2]); source.backup(target); target.close(); source.close()' $databaseSource $database
+    & $pythonExe -c 'import sqlite3,sys; source=sqlite3.connect(sys.argv[1]); target=sqlite3.connect(sys.argv[2]); source.backup(target); target.close(); source.close()' $databaseSource $database
     Assert-Exit 'Copy SQLite database consistently'
 }
 Copy-Source $backendSource $backendStage
@@ -169,15 +173,15 @@ Write-Utf8 (Join-Path $frontendStage '.env.production') "VITE_API_BASE_URL=same-
 
 Push-Location $backendStage
 try {
-    & $config.PythonExe -m venv .venv; Assert-Exit 'Create Python environment'
+    & $pythonExe -m venv .venv; Assert-Exit 'Create Python environment'
     & (Join-Path $backendStage '.venv\Scripts\python.exe') -m pip install -r requirements.txt; Assert-Exit 'Install backend dependencies'
 } finally { Pop-Location }
 Push-Location $frontendStage
 try {
-    & $config.NpmExe ci; Assert-Exit 'Install frontend dependencies'
+    & $npmExe ci; Assert-Exit 'Install frontend dependencies'
     $previousApiBase = [Environment]::GetEnvironmentVariable('VITE_API_BASE_URL', 'Process')
     $env:VITE_API_BASE_URL = 'same-origin'
-    try { & $config.NpmExe run build; Assert-Exit 'Build frontend' }
+    try { & $npmExe run build; Assert-Exit 'Build frontend' }
     finally {
         if ($null -eq $previousApiBase) { Remove-Item Env:VITE_API_BASE_URL -ErrorAction SilentlyContinue }
         else { $env:VITE_API_BASE_URL = $previousApiBase }
