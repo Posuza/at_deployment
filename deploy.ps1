@@ -182,7 +182,7 @@ function Read-DeploymentState {
 function Save-DeploymentState($value) {
     $temp = "$statePath.tmp"
     Write-Utf8 $temp ($value | ConvertTo-Json -Depth 12)
-    if (Test-Path $statePath) { [IO.File]::Replace($temp, $statePath, $null) }
+    if (Test-Path $statePath) { [IO.File]::Replace($temp, $statePath, "$statePath.bak") }
     else { [IO.File]::Move($temp, $statePath) }
 }
 function Test-DeploymentHealth {
