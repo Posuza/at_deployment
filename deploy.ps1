@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
-param([switch]$DryRun)
+param([switch]$DryRun, [switch]$Status)
 
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
@@ -20,6 +20,18 @@ $backendStage = Join-Path $staging 'backend'
 $frontendStage = Join-Path $staging 'frontend'
 $caddyfile = Join-Path $installRoot 'Caddyfile'
 $oldCaddyfile = $null
+$runnerNames = @('run-backend.ps1','run-worker.ps1','run-caddy.ps1')
+$runningBefore = @()
+$createdServices = @()
+$swapStarted = $false
+if ($Status) {
+    Get-Service -Name @($config.BackendService,$config.WorkerService,$config.CaddyService) -ErrorAction SilentlyContinue
+    foreach ($url in @("http://127.0.0.1:$($config.BackendPort)/health","http://127.0.0.1:$($config.ListenPort)/api/health","http://127.0.0.1:$($config.ListenPort)/")) {
+        try { Write-Host "$url : $((Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 5).StatusCode)" }
+        catch { Write-Warning "$url : unavailable" }
+    }
+    return
+}
 $backendMoved = $false
 $frontendMoved = $false
 
@@ -31,7 +43,7 @@ function Assert-Exit([string]$label) {
 }
 function Copy-Source([string]$source, [string]$destination) {
     New-Item -ItemType Directory -Path $destination -Force | Out-Null
-    & robocopy.exe $source $destination /E /NFL /NDL /NJH /NJS /NP /XD .git .venv node_modules dist __pycache__ /XF .env .env.* *.pyc
+    & robocopy.exe $source $destination /E /NFL /NDL /NJH /NJS /NP /XD .git .venv node_modules dist __pycache__ uploads exports /XF .env .env.* *.pyc *.db *.sqlite *.sqlite3 *.db-wal *.db-shm
     if ($LASTEXITCODE -gt 7) { throw "Could not copy $source (robocopy exit $LASTEXITCODE)" }
 }
 function Dotenv-Line([string]$key, [string]$value) {
@@ -70,6 +82,7 @@ function Ensure-Service([string]$name, [string]$script, [string]$arguments) {
     & servy-cli install --name="$name" --path="$powerShell" --params="$parameters"
     Assert-Exit "Install service $name"
     if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { throw "Service $name was not registered" }
+    $script:createdServices += $name
 }
 function Wait-Health([string]$url) {
     for ($attempt = 0; $attempt -lt 20; $attempt++) {
@@ -223,6 +236,13 @@ Assert-Exit 'Validate Caddy configuration'
 
 $services = @([string]$config.CaddyService, [string]$config.WorkerService, [string]$config.BackendService)
 try {
+    if (Test-Path $caddyfile) { $oldCaddyfile = Get-Content $caddyfile -Raw }
+    foreach ($runner in $runnerNames) {
+        $path = Join-Path $installRoot $runner
+        if (Test-Path $path) { Copy-Item $path (Join-Path $backup $runner) -ErrorAction Stop }
+    }
+    $runningBefore = @($services | Where-Object { (Get-Service -Name $_ -ErrorAction SilentlyContinue).Status -eq 'Running' })
+    $swapStarted = $true
     foreach ($name in $services) {
         $service = Get-Service -Name $name -ErrorAction SilentlyContinue
         if ($service -and $service.Status -ne 'Stopped') { Stop-Service -Name $name -Force -ErrorAction Stop }
@@ -231,7 +251,22 @@ try {
     Move-Item $backendStage $backend; $backendMoved = $true
     if (Test-Path $frontend) { Move-Item $frontend (Join-Path $backup 'frontend') }
     Move-Item $frontendStage $frontend; $frontendMoved = $true
-    if (Test-Path $caddyfile) { $oldCaddyfile = Get-Content $caddyfile -Raw }
+    # Python virtual environments are not portable; rebuild at their final path.
+    Remove-Item (Join-Path $backend '.venv') -Recurse -Force
+    Push-Location $backend
+    try {
+        & $pythonExe -m venv .venv; Assert-Exit 'Create final Python environment'
+        & (Join-Path $backend '.venv\Scripts\python.exe') -m pip install -r requirements.txt
+        Assert-Exit 'Install final backend dependencies'
+    } finally { Pop-Location }
+    # FastAPI mounts backend/uploads. Preserve existing files, then link to persistent storage.
+    $persistentUploads = Join-Path $installRoot 'uploads'
+    $previousUploads = Join-Path $backup 'backend\uploads'
+    if (Test-Path $previousUploads) {
+        & robocopy.exe $previousUploads $persistentUploads /E /XC /XN /XO /XJ /NFL /NDL /NJH /NJS /NP
+        if ($LASTEXITCODE -gt 7) { throw 'Preserve previous uploads failed' }
+    }
+    New-Item -ItemType Junction -Path (Join-Path $backend 'uploads') -Target $persistentUploads | Out-Null
     Write-Utf8 $caddyfile $newCaddy
     # Servy runners are generated in the install directory, as in the reference deployer.
     Write-Utf8 (Join-Path $installRoot 'run-backend.ps1') @'
@@ -266,22 +301,40 @@ exit $LASTEXITCODE
     if ((Get-Service -Name $config.WorkerService).Status -ne 'Running') { throw 'Report worker did not start' }
     Start-Service -Name $config.CaddyService
     Wait-Health "http://127.0.0.1:$($config.ListenPort)/api/health"
+    Wait-Health "http://127.0.0.1:$($config.ListenPort)/"
     Write-Host "Deployment healthy at $($config.PublicOrigin)" -ForegroundColor Green
     Write-Host "Backup: $backup"
 } catch {
     $failure = $_
+    if (-not $swapStarted) { throw $failure }
     foreach ($name in $services) {
         $service = Get-Service -Name $name -ErrorAction SilentlyContinue
         if ($service -and $service.Status -ne 'Stopped') { Stop-Service -Name $name -Force -ErrorAction SilentlyContinue }
     }
-    if ($backendMoved) { Remove-Item $backend -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($backendMoved) {
+        $uploadLink = Get-Item (Join-Path $backend 'uploads') -Force -ErrorAction SilentlyContinue
+        if ($uploadLink -and ($uploadLink.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            [IO.Directory]::Delete($uploadLink.FullName)
+        }
+        Remove-Item $backend -Recurse -Force -ErrorAction Stop
+    }
     if ($frontendMoved) { Remove-Item $frontend -Recurse -Force -ErrorAction SilentlyContinue }
     if (Test-Path (Join-Path $backup 'backend')) { Move-Item (Join-Path $backup 'backend') $backend }
     if (Test-Path (Join-Path $backup 'frontend')) { Move-Item (Join-Path $backup 'frontend') $frontend }
     if ($null -ne $oldCaddyfile) { Write-Utf8 $caddyfile $oldCaddyfile }
     elseif (Test-Path $caddyfile) { Remove-Item $caddyfile -Force }
+    foreach ($runner in $runnerNames) {
+        $saved = Join-Path $backup $runner
+        $target = Join-Path $installRoot $runner
+        if (Test-Path $saved) { Copy-Item $saved $target -Force }
+        elseif (Test-Path $target) { Remove-Item $target -Force }
+    }
+    foreach ($name in $createdServices) {
+        & sc.exe delete $name | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Warning "Could not remove newly created service $name" }
+    }
     foreach ($name in @([string]$config.BackendService, [string]$config.WorkerService, [string]$config.CaddyService)) {
-        if (Get-Service -Name $name -ErrorAction SilentlyContinue) { Start-Service -Name $name -ErrorAction SilentlyContinue }
+        if ($runningBefore -contains $name) { Start-Service -Name $name -ErrorAction SilentlyContinue }
     }
     throw $failure
 } finally {
