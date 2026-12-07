@@ -2,6 +2,8 @@
 
 This deployment follows the reference project's Windows Servy + Caddy approach, adapted to this repository. One Servy service runs FastAPI, one runs the patrol report export worker, and one runs Caddy. Caddy serves the built React files and proxies `/api/*` and `/uploads/*` to FastAPI. The frontend uses `VITE_API_BASE_URL=same-origin`.
 
+Only `deploy.ps1` is tracked as a PowerShell script. Like the reference deployer, it generates the service runner scripts inside `InstallRoot` during installation. Settings remain in `deploy.config.json`; credentials go in a gitignored `deploy.secrets.json` copied from the example.
+
 ## Required layout
 
 Run `deploy.ps1` from a checkout containing sibling `backend`, `frontend`, and `database` folders. The source checkout may be the current `ess_ta` folder; `SourceRoot` in `deploy.config.json` defaults to its parent. The Windows server needs PowerShell 5.1, administrator access, Python, Node/npm, `robocopy`, `servy-cli`, and a Caddy executable. Set `CaddyExe` to its actual path. This script does not download prerequisites.

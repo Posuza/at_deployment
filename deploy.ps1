@@ -165,9 +165,30 @@ try {
     Move-Item $frontendStage $frontend; $frontendMoved = $true
     if (Test-Path $caddyfile) { $oldCaddyfile = Get-Content $caddyfile -Raw }
     Write-Utf8 $caddyfile $newCaddy
-    Copy-Item (Join-Path $here 'run-backend.ps1') (Join-Path $installRoot 'run-backend.ps1') -Force
-    Copy-Item (Join-Path $here 'run-worker.ps1') (Join-Path $installRoot 'run-worker.ps1') -Force
-    Copy-Item (Join-Path $here 'run-caddy.ps1') (Join-Path $installRoot 'run-caddy.ps1') -Force
+    # Servy runners are generated in the install directory, as in the reference deployer.
+    Write-Utf8 (Join-Path $installRoot 'run-backend.ps1') @'
+param([Parameter(Mandatory=$true)][string]$InstallRoot, [Parameter(Mandatory=$true)][int]$Port)
+$ErrorActionPreference = 'Stop'
+Set-Location (Join-Path $InstallRoot 'backend')
+$python = Join-Path $InstallRoot 'backend\.venv\Scripts\python.exe'
+& $python -m uvicorn app.main:app --host 127.0.0.1 --port $Port --no-use-colors
+exit $LASTEXITCODE
+'@
+    Write-Utf8 (Join-Path $installRoot 'run-worker.ps1') @'
+param([Parameter(Mandatory=$true)][string]$InstallRoot)
+$ErrorActionPreference = 'Stop'
+Set-Location (Join-Path $InstallRoot 'backend')
+$python = Join-Path $InstallRoot 'backend\.venv\Scripts\python.exe'
+& $python -m app.workers.patrol_report_export_worker
+exit $LASTEXITCODE
+'@
+    Write-Utf8 (Join-Path $installRoot 'run-caddy.ps1') @'
+param([Parameter(Mandatory=$true)][string]$InstallRoot, [Parameter(Mandatory=$true)][string]$CaddyExe)
+$ErrorActionPreference = 'Stop'
+Set-Location $InstallRoot
+& $CaddyExe run --config (Join-Path $InstallRoot 'Caddyfile') --adapter caddyfile
+exit $LASTEXITCODE
+'@
     Ensure-Service ([string]$config.BackendService) (Join-Path $installRoot 'run-backend.ps1') "-InstallRoot `"$installRoot`" -Port $($config.BackendPort)"
     Ensure-Service ([string]$config.WorkerService) (Join-Path $installRoot 'run-worker.ps1') "-InstallRoot `"$installRoot`""
     Ensure-Service ([string]$config.CaddyService) (Join-Path $installRoot 'run-caddy.ps1') "-InstallRoot `"$installRoot`" -CaddyExe `"$($config.CaddyExe)`""
