@@ -127,6 +127,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Rollback failed' }
           $state = Get-Content $statePath -Raw | ConvertFrom-Json
           if ($state.Current.Version -ne 1 -or $state.Previous.Version -ne 2) { throw 'Expected V1 restored' }
+      - name: Verify repeated updates through V4
+        shell: powershell
+        run: |
+          $statePath = Join-Path $env:RUNNER_TEMP 'ess-ta-runtime\deployment-state.json'
+          foreach ($version in @(3,4)) {
+            Add-Content deploy.ps1 "# CI-only revision V$version"
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -TestSQLite
+            if ($LASTEXITCODE -ne 0) { throw "Update V$version failed" }
+            $state = Get-Content $statePath -Raw | ConvertFrom-Json
+            if ($state.Current.Version -ne $version) { throw "Expected V$version" }
+          }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -TestSQLite -Rollback
+          if ($LASTEXITCODE -ne 0) { throw 'V4 rollback failed' }
+          $state = Get-Content $statePath -Raw | ConvertFrom-Json
+          if ($state.Current.Version -ne 3 -or $state.LastVersion -ne 4) { throw 'Expected V3 restored with V4 high-water mark' }
       - name: Verify automatic recovery after failed update
         shell: powershell
         run: |
