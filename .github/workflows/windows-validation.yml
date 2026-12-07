@@ -104,6 +104,29 @@ jobs:
             & .\.venv\Scripts\python.exe -m unittest discover -s tests -p 'test_*.py' -v
             if ($LASTEXITCODE -ne 0) { throw 'Backend tests failed' }
           } finally { Pop-Location }
+      - name: Verify version tracking and unchanged update
+        shell: powershell
+        run: |
+          $statePath = Join-Path $env:RUNNER_TEMP 'ess-ta-runtime\deployment-state.json'
+          $state = Get-Content $statePath -Raw | ConvertFrom-Json
+          if ($state.Current.Version -ne 1 -or $state.Previous) { throw 'Expected initial V1' }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -TestSQLite
+          if ($LASTEXITCODE -ne 0) { throw 'Unchanged update failed' }
+          $state = Get-Content $statePath -Raw | ConvertFrom-Json
+          if ($state.Current.Version -ne 1) { throw 'Unchanged update advanced version' }
+      - name: Verify changed update and rollback
+        shell: powershell
+        run: |
+          $statePath = Join-Path $env:RUNNER_TEMP 'ess-ta-runtime\deployment-state.json'
+          Add-Content deploy.ps1 '# CI-only installer revision to exercise update'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -TestSQLite
+          if ($LASTEXITCODE -ne 0) { throw 'Changed update failed' }
+          $state = Get-Content $statePath -Raw | ConvertFrom-Json
+          if ($state.Current.Version -ne 2 -or $state.Previous.Version -ne 1) { throw 'Expected V2 with V1 rollback' }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -TestSQLite -Rollback
+          if ($LASTEXITCODE -ne 0) { throw 'Rollback failed' }
+          $state = Get-Content $statePath -Raw | ConvertFrom-Json
+          if ($state.Current.Version -ne 1 -or $state.Previous.Version -ne 2) { throw 'Expected V1 restored' }
       - name: Collect Windows runtime failure diagnostics
         if: failure()
         shell: powershell
