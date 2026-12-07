@@ -44,3 +44,5 @@ jobs:
           $code = $LASTEXITCODE
           $output | Out-String | Write-Host
           if ($code -eq 0 -or ($output | Out-String) -notmatch 'valid and distinct') { throw 'Expected duplicate-port rejection' }
+          Write-Host 'PASS: installer correctly rejected duplicate ports'
+          exit 0
