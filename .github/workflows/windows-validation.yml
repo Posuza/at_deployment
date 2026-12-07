@@ -1,0 +1,46 @@
+name: Windows deployment validation
+on:
+  push:
+    branches: [retire-patrol-worker]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  powershell:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse installer with Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $tokens = $null
+          $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'deploy.ps1'), [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { $errors | Out-String | Write-Host; throw 'Installer syntax errors' }
+          Write-Host "PowerShell $($PSVersionTable.PSVersion): syntax passed"
+      - name: Validate isolated development deployment plan
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $config = Get-Content deploy.config.json -Raw | ConvertFrom-Json
+          $config.Environment = 'development'
+          $config.InstallRoot = Join-Path $env:RUNNER_TEMP 'ess-ta-ci-install'
+          $config.MediaStoragePath = Join-Path $config.InstallRoot 'at_image'
+          $config.FrontendBranch = 'retire-patrol-ui'
+          $config.BackendBranch = 'mysql-production-compatibility'
+          $config.FrontendPublicUrl = 'https://attendance-ci.invalid'
+          $config | ConvertTo-Json -Depth 10 | Set-Content deploy.config.json -Encoding UTF8
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -DryRun
+          if ($LASTEXITCODE -ne 0) { throw 'Dry run failed' }
+          if (Test-Path $config.InstallRoot) { throw 'Dry run created installation directory' }
+      - name: Reject duplicate ports
+        shell: powershell
+        run: |
+          $config = Get-Content deploy.config.json -Raw | ConvertFrom-Json
+          $config.BackendPort = $config.FrontendPort
+          $config | ConvertTo-Json -Depth 10 | Set-Content deploy.config.json -Encoding UTF8
+          $ErrorActionPreference = 'Continue'
+          $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -DryRun 2>&1
+          $code = $LASTEXITCODE
+          $output | Out-String | Write-Host
+          if ($code -eq 0 -or ($output | Out-String) -notmatch 'valid and distinct') { throw 'Expected duplicate-port rejection' }
