@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
 param([switch]$DryRun, [switch]$Status,
-    [ValidateSet('Deploy','Frontend','Backend','Worker','Caddy')][string]$Mode = 'Deploy')
+    [ValidateSet('Deploy','Frontend','Backend','Caddy')][string]$Mode = 'Deploy')
 
 $ErrorActionPreference = 'Stop'
 # Service modes never execute deployment or read deployment credentials.
@@ -27,13 +27,6 @@ if ($Mode -ne 'Deploy') {
         Set-Location (Join-Path $InstallRoot 'backend')
         $python = Join-Path $InstallRoot 'backend\.venv\Scripts\python.exe'
         & $python -m uvicorn app.main:app --host 127.0.0.1 --port $Port --no-use-colors
-        exit $LASTEXITCODE
-    }
-    Worker {
-        $ErrorActionPreference = 'Stop'
-        Set-Location (Join-Path $InstallRoot 'backend')
-        $python = Join-Path $InstallRoot 'backend\.venv\Scripts\python.exe'
-        & $python -m app.workers.patrol_report_export_worker
         exit $LASTEXITCODE
     }
     Caddy {
@@ -375,18 +368,20 @@ try {
     Write-Utf8 (Join-Path $installRoot 'runtime.config.json') ($runtimeConfig | ConvertTo-Json)
     Ensure-Service $frontendService $installedScript '-Mode Frontend'
     Ensure-Service $backendService $installedScript '-Mode Backend'
-    Ensure-Service $workerService $installedScript '-Mode Worker'
     Ensure-Service $caddyService $installedScript '-Mode Caddy'
     Start-Service -Name $backendService
     Wait-Health "http://127.0.0.1:$($config.BackendPort)/health"
-    Start-Service -Name $workerService
-    if ((Get-Service -Name $workerService).Status -ne 'Running') { throw 'Report worker did not start' }
     Start-Service -Name $frontendService
     Wait-Health "http://127.0.0.1:$($config.FrontendPort)/"
     Start-Service -Name $caddyService
     Wait-Health "http://127.0.0.1:$($config.CaddyPort)$($config.ApiPrefix)/health"
     Wait-Health "http://127.0.0.1:$($config.CaddyPort)/"
     Wait-Health "http://127.0.0.1:$($config.CaddyAdminPort)/config/"
+    # Retire only after successful health checks. Keep rollback service registration until then.
+    if (Get-Service -Name $workerService -ErrorAction SilentlyContinue) {
+        & sc.exe delete $workerService | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Warning "Retired patrol worker is stopped but could not be unregistered: $workerService" }
+    }
     Write-Host "Deployment healthy at $($config.FrontendPublicUrl)" -ForegroundColor Green
     Write-Host "Backup: $backup"
 } catch {
