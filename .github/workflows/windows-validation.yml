@@ -17,6 +17,8 @@ jobs:
           $errors = $null
           $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'deploy.ps1'), [ref]$tokens, [ref]$errors)
           if ($errors.Count) { $errors | Out-String | Write-Host; throw 'Installer syntax errors' }
+          $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'deployment.ps1'), [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { $errors | Out-String | Write-Host; throw 'Development installer syntax errors' }
           Write-Host "PowerShell $($PSVersionTable.PSVersion): syntax passed"
       - name: Validate production and development plans
         shell: powershell
@@ -95,6 +97,18 @@ jobs:
             & .\.venv\Scripts\python.exe -m unittest discover -s tests -p 'test_*.py' -v
             if ($LASTEXITCODE -ne 0) { throw 'Backend tests failed' }
           } finally { Pop-Location }
+      - name: Verify occupied production port is untouched
+        shell: powershell
+        run: |
+          $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback,3212)
+          $listener.Start()
+          try {
+            $before = Get-NetTCPConnection -LocalPort 3212 -State Listen | Select-Object -First 1
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -TestSQLite
+            if ($LASTEXITCODE -ne 0) { throw 'Development update failed with occupied production port' }
+            $after = Get-NetTCPConnection -LocalPort 3212 -State Listen | Select-Object -First 1
+            if (!$after -or $before.OwningProcess -ne $after.OwningProcess) { throw 'Production listener was interrupted' }
+          } finally { $listener.Stop() }
       - name: Verify version tracking and unchanged update
         shell: powershell
         run: |
