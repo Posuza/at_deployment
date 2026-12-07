@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
-param([switch]$DryRun, [switch]$Status,
+param([switch]$DryRun, [switch]$Status, [switch]$TestSQLite,
     [ValidateSet('Deploy','Frontend','Backend','Caddy')][string]$Mode = 'Deploy')
 
 $ErrorActionPreference = 'Stop'
@@ -48,6 +48,8 @@ $installRoot = [IO.Path]::GetFullPath($config.InstallRoot)
 if ([IO.Path]::GetFullPath($PSCommandPath) -eq (Join-Path $installRoot 'deploy.ps1')) { throw 'Run deployment from the source deployment directory' }
 $environmentName = ([string]$config.Environment).Trim().ToLowerInvariant()
 if ($environmentName -notin @('production', 'development')) { throw 'Environment must be production or development' }
+if ($TestSQLite -and $environmentName -ne 'development') { throw 'TestSQLite is restricted to development' }
+$dbDriver = if ($TestSQLite) { 'sqlite' } else { 'mysql' }
 $servicePrefix = if ($environmentName -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
 $frontendService = "$servicePrefix-frontend"
 $backendService = "$servicePrefix-backend"
@@ -196,7 +198,7 @@ Write-Host "Image storage: $mediaStorage (via $uploadsAlias)"
 Write-Host "Public origin: $(if ($config.FrontendPublicUrl) { $config.FrontendPublicUrl } else { 'chosen on the Windows server during deployment' })"
 Write-Host "Frontend: 127.0.0.1:$($config.FrontendPort)"
 Write-Host "API: 127.0.0.1:$($config.BackendPort); Caddy: :$($config.CaddyPort); Admin: 127.0.0.1:$($config.CaddyAdminPort)"
-Write-Host 'Database: external MySQL service (connection read from deploy.secrets.json)'
+Write-Host "Database driver: $dbDriver"
 if ($DryRun) {
     Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource
     Sync-Repository ([string]$config.FrontendRepo) ([string]$config.FrontendBranch) $frontendSource
@@ -217,7 +219,7 @@ if ($config.FrontendPublicUrl -notmatch '^https?://[^/]+$' -or $config.FrontendP
 $secrets = Get-Content $secretsPath -Raw | ConvertFrom-Json
 if ([string]$secrets.JwtSecretKey -match '^REPLACE_' -or ([string]$secrets.JwtSecretKey).Length -lt 32) { throw 'Set a unique JwtSecretKey of at least 32 characters' }
 if ([string]$secrets.ReportExportQueueKey -match '^REPLACE_' -or ([string]$secrets.ReportExportQueueKey).Length -lt 16) { throw 'Set a unique ReportExportQueueKey of at least 16 characters' }
-if (-not $secrets.db -or [string]$secrets.db.host -match '^REPLACE_|^$' -or [string]$secrets.db.name -match '^REPLACE_|^$' -or [string]$secrets.db.user -match '^REPLACE_|^$' -or [string]$secrets.db.password -match '^REPLACE_|^$' -or [int]$secrets.db.port -lt 1) {
+if (-not $TestSQLite -and (-not $secrets.db -or [string]$secrets.db.host -match '^REPLACE_|^$' -or [string]$secrets.db.name -match '^REPLACE_|^$' -or [string]$secrets.db.user -match '^REPLACE_|^$' -or [string]$secrets.db.password -match '^REPLACE_|^$' -or [int]$secrets.db.port -lt 1)) {
     throw 'Set db.host, db.port, db.name, db.user, and db.password in deploy.secrets.json'
 }
 Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource
@@ -239,13 +241,8 @@ $envLines = @(
     "APP_ENV=$environmentName",
     'APP_HOST=127.0.0.1',
     "APP_PORT=$($config.BackendPort)",
-    'DB_DRIVER=mysql',
-    'DB_ENGINE=mysql',
-    (Dotenv-Line 'DB_HOST' ([string]$secrets.db.host)),
-    "DB_PORT=$([int]$secrets.db.port)",
-    (Dotenv-Line 'DB_NAME' ([string]$secrets.db.name)),
-    (Dotenv-Line 'DB_USER' ([string]$secrets.db.user)),
-    (Dotenv-Line 'DB_PASSWORD' ([string]$secrets.db.password)),
+    "DB_DRIVER=$dbDriver",
+    "DB_ENGINE=$dbDriver",
     (Dotenv-Line 'FRONTEND_ORIGIN' ([string]$config.FrontendPublicUrl)),
     (Dotenv-Line 'FRONTEND_URL' ([string]$config.FrontendPublicUrl)),
     (Dotenv-Line 'JWT_SECRET_KEY' ([string]$secrets.JwtSecretKey)),
@@ -257,6 +254,20 @@ $envLines = @(
     (Dotenv-Line 'REPORT_EXPORT_ROOT' (Join-Path $installRoot 'exports')),
     (Dotenv-Line 'REPORT_EXPORT_QUEUE_KEY' ([string]$secrets.ReportExportQueueKey))
 )
+if ($TestSQLite) {
+    $dbDir = Join-Path $installRoot 'database'
+    New-Item -ItemType Directory -Path $dbDir -Force | Out-Null
+    $envLines += (Dotenv-Line 'SQLITE_DB_FILE' (Join-Path $dbDir 'ci-test.db'))
+    $envLines += (Dotenv-Line 'SQLITE_PATH' (Join-Path $dbDir 'ci-test.db'))
+} else {
+    $envLines += @(
+        (Dotenv-Line 'DB_HOST' ([string]$secrets.db.host)),
+        "DB_PORT=$([int]$secrets.db.port)",
+        (Dotenv-Line 'DB_NAME' ([string]$secrets.db.name)),
+        (Dotenv-Line 'DB_USER' ([string]$secrets.db.user)),
+        (Dotenv-Line 'DB_PASSWORD' ([string]$secrets.db.password))
+    )
+}
 Write-Utf8 (Join-Path $backendStage '.env') ($envLines -join "`n")
 Write-Utf8 (Join-Path $frontendStage '.env.production') "VITE_API_BASE_URL=same-origin`n"
 
@@ -264,10 +275,10 @@ Push-Location $backendStage
 try {
     & $pythonExe -m venv .venv; Assert-Exit 'Create Python environment'
     & (Join-Path $backendStage '.venv\Scripts\python.exe') -m pip install -r requirements.txt; Assert-Exit 'Install backend dependencies'
-    & (Join-Path $backendStage '.venv\Scripts\python.exe') -c "from app.core.config import settings; assert settings.DB_DRIVER == 'mysql'; print('MySQL configuration accepted')"
-    Assert-Exit 'Validate backend MySQL configuration'
+    & (Join-Path $backendStage '.venv\Scripts\python.exe') -c "from app.core.config import settings; assert settings.DB_DRIVER == '$dbDriver'; print('Database configuration accepted')"
+    Assert-Exit 'Validate backend database configuration'
     & (Join-Path $backendStage '.venv\Scripts\python.exe') -c "from sqlalchemy import text; from app.core.database import engine; connection=engine.connect(); print(connection.execute(text('SELECT 1')).scalar()); connection.close()"
-    Assert-Exit 'Connect to MySQL service'
+    Assert-Exit 'Connect to selected database'
 } finally { Pop-Location }
 Push-Location $frontendStage
 try {
