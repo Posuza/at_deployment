@@ -26,8 +26,11 @@ if ($Mode -ne 'Deploy') {
         $ErrorActionPreference = 'Stop'
         Set-Location (Join-Path $InstallRoot 'backend')
         $python = Join-Path $InstallRoot 'backend\.venv\Scripts\python.exe'
-        & $python -m uvicorn app.main:app --host 127.0.0.1 --port $Port --no-use-colors
-        exit $LASTEXITCODE
+        $logs = Join-Path $InstallRoot 'logs\backend'
+        New-Item -ItemType Directory -Path $logs -Force | Out-Null
+        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+        $process = Start-Process -FilePath $python -ArgumentList @('-m','uvicorn','app.main:app','--host','127.0.0.1','--port',"$Port",'--no-use-colors') -WorkingDirectory (Get-Location).Path -RedirectStandardOutput (Join-Path $logs "stdout-$stamp.log") -RedirectStandardError (Join-Path $logs "stderr-$stamp.log") -NoNewWindow -PassThru -Wait
+        exit $process.ExitCode
     }
     Caddy {
         $ErrorActionPreference = 'Stop'
@@ -279,6 +282,8 @@ try {
     Assert-Exit 'Validate backend database configuration'
     & (Join-Path $backendStage '.venv\Scripts\python.exe') -c "from sqlalchemy import text; from app.core.database import engine; connection=engine.connect(); print(connection.execute(text('SELECT 1')).scalar()); connection.close()"
     Assert-Exit 'Connect to selected database'
+    & (Join-Path $backendStage '.venv\Scripts\python.exe') -c "from app.main import app; print('Backend application import passed')"
+    Assert-Exit 'Import backend application'
 } finally { Pop-Location }
 Push-Location $frontendStage
 try {
