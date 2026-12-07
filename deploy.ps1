@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
-param([switch]$DryRun, [switch]$Status, [switch]$TestSQLite,
+param([switch]$DryRun, [switch]$Status, [switch]$TestSQLite, [switch]$Apply, [switch]$Rollback,
     [ValidateSet('Deploy','Frontend','Backend','Caddy')][string]$Mode = 'Deploy')
 
 $ErrorActionPreference = 'Stop'
@@ -65,12 +65,13 @@ $backendSource = Join-Path $sourceRoot 'backend'
 $frontendSource = Join-Path $sourceRoot 'frontend'
 $backend = Join-Path $installRoot 'backend'
 $frontend = Join-Path $installRoot 'frontend'
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 $staging = Join-Path $installRoot "staging-$stamp"
 $backup = Join-Path $installRoot "backup-$stamp"
 $backendStage = Join-Path $staging 'backend'
 $frontendStage = Join-Path $staging 'frontend'
 $caddyfile = Join-Path $installRoot 'Caddyfile'
+$statePath = Join-Path $installRoot 'deployment-state.json'
 $oldCaddyfile = $null
 $backendMoved = $false
 $frontendMoved = $false
@@ -174,6 +175,112 @@ function Wait-Health([string]$url) {
 
 $ports = @([int]$config.FrontendPort, [int]$config.BackendPort, [int]$config.CaddyPort, [int]$config.CaddyAdminPort)
 if (@($ports | Where-Object { $_ -lt 1 -or $_ -gt 65535 }).Count -gt 0 -or @($ports | Select-Object -Unique).Count -ne 4) { throw 'FrontendPort, BackendPort, CaddyPort and CaddyAdminPort must be valid and distinct' }
+
+function Read-DeploymentState {
+    if (Test-Path $statePath) { return (Get-Content $statePath -Raw | ConvertFrom-Json) }
+}
+function Save-DeploymentState($value) {
+    $temp = "$statePath.tmp"
+    Write-Utf8 $temp ($value | ConvertTo-Json -Depth 12)
+    if (Test-Path $statePath) { [IO.File]::Replace($temp, $statePath, $null) }
+    else { [IO.File]::Move($temp, $statePath) }
+}
+function Test-DeploymentHealth {
+    foreach ($name in @($backendService,$frontendService,$caddyService)) {
+        if ((Get-Service -Name $name -ErrorAction SilentlyContinue).Status -ne 'Running') { throw "Service not running: $name" }
+    }
+    foreach ($url in @("http://127.0.0.1:$($config.BackendPort)/health","http://127.0.0.1:$($config.FrontendPort)/","http://127.0.0.1:$($config.CaddyPort)/api/health","http://127.0.0.1:$($config.CaddyPort)/","http://127.0.0.1:$($config.CaddyAdminPort)/config/")) { Wait-Health $url }
+}
+function Stop-AttendanceServices {
+    foreach ($name in @($caddyService,$frontendService,$backendService)) {
+        $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if ($svc -and $svc.Status -ne 'Stopped') { Stop-Service -Name $name -Force -ErrorAction Stop }
+    }
+}
+function Start-AttendanceServices {
+    foreach ($name in @($backendService,$frontendService,$caddyService)) {
+        if ((Get-Service -Name $name -ErrorAction Stop).Status -ne 'Running') { Start-Service -Name $name }
+    }
+}
+function Invoke-PreviousRelease {
+    $state = Read-DeploymentState
+    if (!$state -or !$state.Previous -or !$state.PreviousBackup) { throw 'No previous successful managed release is available' }
+    $previous = [IO.Path]::GetFullPath([string]$state.PreviousBackup)
+    if ((Split-Path $previous -Parent) -ne $installRoot -or (Split-Path $previous -Leaf) -notlike 'backup-*') { throw 'Invalid rollback snapshot path' }
+    $names = @('backend','frontend','deploy.ps1','runtime.config.json','Caddyfile')
+    foreach ($name in $names) { Assert-Path (Join-Path $previous $name) "Previous release $name"; Assert-Path (Join-Path $installRoot $name) "Current release $name" }
+    if ($state.Current.ConfigHash -ne $state.Previous.ConfigHash -or $state.Current.SecretsHash -ne $state.Previous.SecretsHash -or $state.Current.Origin -ne $state.Previous.Origin) { throw 'Configuration or secrets changed between releases; manual rollback review required' }
+    if ((Get-FileHash $configPath).Hash -ne $state.Current.ConfigHash -or (Get-FileHash $secretsPath).Hash -ne $state.Current.SecretsHash) { throw 'Configuration or secrets changed since deployment; manual rollback review required' }
+    $holding = Join-Path $installRoot ("backup-rollback-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+    New-Item -ItemType Directory -Path $holding | Out-Null
+    $moved = @()
+    $restored = @()
+    try {
+        Stop-AttendanceServices
+        Assert-PortsAvailable
+        foreach ($name in $names) {
+            Move-Item -LiteralPath (Join-Path $installRoot $name) -Destination (Join-Path $holding $name)
+            $moved += $name
+            Move-Item -LiteralPath (Join-Path $previous $name) -Destination (Join-Path $installRoot $name)
+            $restored += $name
+        }
+        Start-AttendanceServices
+        Test-DeploymentHealth
+        Save-DeploymentState @{ Current=$state.Previous; Previous=$state.Current; PreviousBackup=$holding; LastVersion=$state.LastVersion }
+        Write-Host "Rollback successful: V$($state.Previous.Version)" -ForegroundColor Green
+    } catch {
+        $failure = $_
+        Stop-AttendanceServices
+        foreach ($name in $restored) { Move-Item -LiteralPath (Join-Path $installRoot $name) -Destination (Join-Path $previous $name) }
+        foreach ($name in $moved) { Move-Item -LiteralPath (Join-Path $holding $name) -Destination (Join-Path $installRoot $name) }
+        Start-AttendanceServices
+        Test-DeploymentHealth
+        throw $failure
+    }
+}
+function Show-DeploymentMenu {
+    while ($true) {
+        $state = Read-DeploymentState
+        Write-Host ''
+        Write-Host "ESS Attendance Deployment Manager" -ForegroundColor Cyan
+        Write-Host "Environment: $environmentName | Root: $installRoot"
+        if ($state) { Write-Host "Current: V$($state.Current.Version) | Previous: $(if ($state.Previous) { 'V' + $state.Previous.Version } else { 'None' })" }
+        else { Write-Host 'Current: not yet version-tracked' }
+        Write-Host "Frontend $($config.FrontendPort) | Backend $($config.BackendPort) | Caddy $($config.CaddyPort) | Admin $($config.CaddyAdminPort)"
+        Write-Host '1) Initial installation'
+        Write-Host '2) Update complete deployment'
+        Write-Host '4) Service status / health check'
+        Write-Host '5) Start all services'
+        Write-Host '6) Stop all services'
+        Write-Host '7) Restart all services'
+        Write-Host '9) Rollback complete deployment'
+        Write-Host '0) Exit'
+        try {
+            switch (Read-Host 'Select an option') {
+                '1' {
+                    if (Test-Path (Join-Path $installRoot 'runtime.config.json')) { Write-Warning 'Already installed; use Update (2)'; break }
+                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Apply
+                    Assert-Exit 'Installation'
+                }
+                '2' {
+                    if (!(Test-Path (Join-Path $installRoot 'runtime.config.json'))) { Write-Warning 'Not installed; use Initial installation (1)'; break }
+                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Apply
+                    Assert-Exit 'Update'
+                }
+                '4' { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Status }
+                '5' { Start-AttendanceServices; Test-DeploymentHealth }
+                '6' { Stop-AttendanceServices }
+                '7' { Stop-AttendanceServices; Start-AttendanceServices; Test-DeploymentHealth }
+                '9' { if ((Read-Host 'Restore previous application release? Type YES') -ceq 'YES') { Invoke-PreviousRelease } }
+                '0' { return }
+                default { Write-Warning 'Invalid choice' }
+            }
+        } catch { Write-Warning $_.Exception.Message }
+    }
+}
+
+if ($Rollback) { Invoke-PreviousRelease; return }
+if (!$DryRun -and !$Status -and !$TestSQLite -and !$Apply) { Show-DeploymentMenu; return }
 if ($Status) {
     Get-Service -Name @($frontendService,$backendService,$workerService,$caddyService) -ErrorAction SilentlyContinue
     foreach ($url in @("http://127.0.0.1:$($config.FrontendPort)/", "http://127.0.0.1:$($config.BackendPort)/health", "http://127.0.0.1:$($config.CaddyPort)/api/health", "http://127.0.0.1:$($config.CaddyPort)/", "http://127.0.0.1:$($config.CaddyAdminPort)/config/")) {
@@ -239,6 +346,16 @@ Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $b
 Sync-Repository ([string]$config.FrontendRepo) ([string]$config.FrontendBranch) $frontendSource
 Assert-Path (Join-Path $backendSource 'requirements.txt') 'Python requirements'
 Assert-Path (Join-Path $frontendSource 'package-lock.json') 'npm lockfile'
+$priorState = Read-DeploymentState
+$backendCommit = (& git -C $backendSource rev-parse HEAD).Trim(); Assert-Exit 'Read backend commit'
+$frontendCommit = (& git -C $frontendSource rev-parse HEAD).Trim(); Assert-Exit 'Read frontend commit'
+$release = @{ BackendCommit=$backendCommit; FrontendCommit=$frontendCommit; InstallerHash=(Get-FileHash $PSCommandPath).Hash; ConfigHash=(Get-FileHash $configPath).Hash; SecretsHash=(Get-FileHash $secretsPath).Hash; Origin=[string]$config.FrontendPublicUrl; DatabaseDriver=$dbDriver }
+if ($priorState -and @($release.Keys | Where-Object { [string]$release[$_] -ne [string]$priorState.Current.$_ }).Count -eq 0) {
+    try { Test-DeploymentHealth; Write-Host "V$($priorState.Current.Version) is up to date; no rebuild required." -ForegroundColor Green; exit 0 }
+    catch { Write-Warning 'Current deployment is unhealthy; rebuilding.' }
+}
+$release.Version = if ($priorState) { [int]$priorState.LastVersion + 1 } else { 1 }
+$release.DeployedAt = (Get-Date).ToString('o')
 
 New-Item -ItemType Directory -Path $installRoot, (Join-Path $installRoot 'caddy'), (Join-Path $installRoot 'exports'), $staging, $backup -Force | Out-Null
 if (-not (Test-Path $caddyExe)) {
@@ -404,6 +521,9 @@ try {
     Wait-Health "http://127.0.0.1:$($config.CaddyPort)$($config.ApiPrefix)/health"
     Wait-Health "http://127.0.0.1:$($config.CaddyPort)/"
     Wait-Health "http://127.0.0.1:$($config.CaddyAdminPort)/config/"
+    if ($null -ne $oldCaddyfile) { Write-Utf8 (Join-Path $backup 'Caddyfile') $oldCaddyfile }
+    Save-DeploymentState @{ Current=$release; Previous=$(if ($priorState) { $priorState.Current } else { $null }); PreviousBackup=$(if ($priorState) { $backup } else { $null }); LastVersion=$release.Version }
+    Write-Host "Global deployment version: V$($release.Version)" -ForegroundColor Green
     # Retire only after successful health checks. Keep rollback service registration until then.
     if (Get-Service -Name $workerService -ErrorAction SilentlyContinue) {
         & sc.exe delete $workerService | Out-Null
