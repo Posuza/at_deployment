@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
-param([switch]$DryRun, [switch]$Status, [switch]$TestSQLite, [switch]$Apply, [switch]$Rollback, [ValidateSet('production','development','test')][string]$Environment,
+param([switch]$DryRun, [switch]$Status, [switch]$TestSQLite, [switch]$Apply, [switch]$Rollback, [ValidateSet('production','development')][string]$Environment = 'production', [ValidateSet('C','D')][string]$Drive,
     [ValidateSet('Deploy','Frontend','Backend','Caddy')][string]$Mode = 'Deploy')
 
 $ErrorActionPreference = 'Stop'
@@ -47,19 +47,32 @@ $profile = if ($Environment -and $Environment -ne 'production') { ".$Environment
 $configPath = Join-Path $here "deploy$profile.config.json"
 $secretsPath = Join-Path $here "deploy$profile.secrets.json"
 $profileArgs = @()
-if ($Environment) { $profileArgs = @('-Environment', $Environment) }
+$profileArgs = @('-Environment', $Environment)
 $config = Get-Content $configPath -Raw | ConvertFrom-Json
 $sourceRoot = Split-Path $here -Parent
+if ($Environment -eq 'development' -and $Drive -and $Drive -ne 'D') { throw 'Development installation is restricted to drive D' }
+if ($Environment -eq 'production' -and $Drive) {
+    $newRoot = ('{0}:\ESS\ess_ta' -f $Drive)
+    if ($config.InstallRoot -ne $newRoot -and ((Test-Path (Join-Path $config.InstallRoot 'runtime.config.json')) -or @(Get-Service -Name @('ess-ta-frontend','ess-ta-backend','ess-ta-caddy') -ErrorAction SilentlyContinue).Count)) { throw 'Production is already installed; drive relocation is not an update' }
+    $config.InstallRoot = $newRoot
+    $config.MediaStoragePath = Join-Path $newRoot 'at_image'
+    if (!$DryRun -and !$Status -and !$Rollback) {
+        if (!(Test-Path ('{0}:\' -f $Drive))) { throw "Drive $Drive is not available" }
+        $config | ConvertTo-Json -Depth 10 | Set-Content $configPath -Encoding UTF8
+    }
+}
 $installRoot = [IO.Path]::GetFullPath($config.InstallRoot)
 if ([IO.Path]::GetFullPath($PSCommandPath) -eq (Join-Path $installRoot 'deploy.ps1')) { throw 'Run deployment from the source deployment directory' }
 $environmentName = ([string]$config.Environment).Trim().ToLowerInvariant()
-if ($environmentName -notin @('production', 'development', 'test')) { throw 'Environment must be production, development or test' }
+if ($environmentName -notin @('production', 'development')) { throw 'Environment must be production or development' }
 if ($Environment -and $Environment -ne $environmentName) { throw 'Selected environment does not match configuration' }
 if ($TestSQLite -and $environmentName -eq 'production') { throw 'TestSQLite is restricted to non-production' }
 $dbDriver = if ($TestSQLite) { 'sqlite' } else { 'mysql' }
-$servicePrefix = switch ($environmentName) { 'development' { 'ess-ta-dev' } 'test' { 'ess-ta-test' } default { 'ess-ta' } }
+$servicePrefix = if ($environmentName -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
 if ($config.ServicePrefix -and [string]$config.ServicePrefix -ne $servicePrefix) { throw 'ServicePrefix must match the selected environment' }
-if ($Environment -and $environmentName -ne 'production') {
+if ($environmentName -eq 'development') {
+    if ([IO.Path]::GetPathRoot($installRoot) -ne 'D:\' -or [IO.Path]::GetPathRoot([IO.Path]::GetFullPath([string]$config.MediaStoragePath)) -ne 'D:\') { throw 'Development installation and media storage must be on drive D' }
+
     $sourceRoot = Join-Path $here "sources-$environmentName"
     $production = Get-Content (Join-Path $here 'deploy.config.json') -Raw | ConvertFrom-Json
     $prodRoot = [IO.Path]::GetFullPath([string]$production.InstallRoot).TrimEnd('\')
@@ -276,8 +289,15 @@ function Show-DeploymentMenu {
             switch (Read-Host 'Select an option') {
                 '1' {
                     if (Test-Path (Join-Path $installRoot 'runtime.config.json')) { Write-Warning 'Already installed; use Update (2)'; break }
-                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @profileArgs -Apply
+                    $installArgs = @()
+                    if ($environmentName -eq 'production') {
+                        $choice = (Read-Host 'Installation drive (C or D)').Trim().ToUpperInvariant()
+                        if ($choice -notin @('C','D')) { throw 'Select C or D' }
+                        $installArgs = @('-Drive', $choice)
+                    }
+                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @profileArgs @installArgs -Apply
                     Assert-Exit 'Installation'
+                    return
                 }
                 '2' {
                     if (!(Test-Path (Join-Path $installRoot 'runtime.config.json'))) { Write-Warning 'Not installed; use Initial installation (1)'; break }
@@ -311,6 +331,7 @@ if ($config.FrontendPublicUrl -and ($config.FrontendPublicUrl -notmatch '^https?
 }
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'Git is required' }
 if (-not $DryRun) {
+    Assert-Path ([IO.Path]::GetPathRoot($installRoot)) 'Installation drive'
     Assert-Path $secretsPath 'Deployment secrets'
     if (-not (Get-Command servy-cli -ErrorAction SilentlyContinue)) { throw 'servy-cli is required' }
     $pythonCommand = Get-Command python -ErrorAction SilentlyContinue
