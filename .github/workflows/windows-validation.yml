@@ -33,6 +33,14 @@ jobs:
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -DryRun
           if ($LASTEXITCODE -ne 0) { throw 'Dry run failed' }
           if (Test-Path $config.InstallRoot) { throw 'Dry run created installation directory' }
+      - name: Validate explicit non-production profiles
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($profile in @('development','test')) {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -Environment $profile -DryRun
+            if ($LASTEXITCODE -ne 0) { throw "Profile $profile validation failed" }
+          }
       - name: Reject duplicate ports
         shell: powershell
         run: |
