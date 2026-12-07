@@ -11,10 +11,8 @@ $sourceRoot = Split-Path $here -Parent
 $installRoot = [IO.Path]::GetFullPath($config.InstallRoot)
 $backendSource = Join-Path $sourceRoot 'backend'
 $frontendSource = Join-Path $sourceRoot 'frontend'
-$databaseSource = [IO.Path]::GetFullPath((Join-Path $sourceRoot $config.DatabaseSource))
 $backend = Join-Path $installRoot 'backend'
 $frontend = Join-Path $installRoot 'frontend'
-$database = Join-Path $installRoot 'database\guts_ess_final.db'
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $staging = Join-Path $installRoot "staging-$stamp"
 $backup = Join-Path $installRoot "backup-$stamp"
@@ -84,7 +82,6 @@ function Wait-Health([string]$url) {
     throw "Health check failed: $url"
 }
 
-Assert-Path $databaseSource 'SQLite source database'
 if ([int]$config.BackendPort -eq [int]$config.ListenPort) { throw 'BackendPort and ListenPort must differ' }
 if ($config.PublicOrigin -and ($config.PublicOrigin -notmatch '^https?://[^/]+$' -or $config.PublicOrigin -match 'localhost|127\.0\.0\.1')) {
     throw 'PublicOrigin must be a browser reachable server origin without a trailing slash'
@@ -114,7 +111,7 @@ Write-Host "Source: $sourceRoot"
 Write-Host "Install: $installRoot"
 Write-Host "Public origin: $(if ($config.PublicOrigin) { $config.PublicOrigin } else { 'chosen on the Windows server during deployment' })"
 Write-Host "API: 127.0.0.1:$($config.BackendPort); Caddy: :$($config.ListenPort)"
-Write-Host "Database: $database (preserved on redeploy)"
+Write-Host 'Database: external MySQL service (connection read from deploy.secrets.json)'
 if ($DryRun) {
     if ($config.GitSync) {
         Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource
@@ -137,6 +134,9 @@ if ($config.PublicOrigin -notmatch '^https?://[^/]+$' -or $config.PublicOrigin -
 $secrets = Get-Content $secretsPath -Raw | ConvertFrom-Json
 if ([string]$secrets.JwtSecretKey -match '^REPLACE_' -or ([string]$secrets.JwtSecretKey).Length -lt 32) { throw 'Set a unique JwtSecretKey of at least 32 characters' }
 if ([string]$secrets.ReportExportQueueKey -match '^REPLACE_' -or ([string]$secrets.ReportExportQueueKey).Length -lt 16) { throw 'Set a unique ReportExportQueueKey of at least 16 characters' }
+if (-not $secrets.db -or [string]$secrets.db.host -match '^REPLACE_|^$' -or [string]$secrets.db.name -match '^REPLACE_|^$' -or [string]$secrets.db.user -match '^REPLACE_|^$' -or [string]$secrets.db.password -match '^REPLACE_|^$' -or [int]$secrets.db.port -lt 1) {
+    throw 'Set db.host, db.port, db.name, db.user, and db.password in deploy.secrets.json'
+}
 if ($config.GitSync) {
     Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource
     Sync-Repository ([string]$config.FrontendRepo) ([string]$config.FrontendBranch) $frontendSource
@@ -144,11 +144,7 @@ if ($config.GitSync) {
 Assert-Path (Join-Path $backendSource 'requirements.txt') 'Python requirements'
 Assert-Path (Join-Path $frontendSource 'package-lock.json') 'npm lockfile'
 
-New-Item -ItemType Directory -Path $installRoot, (Join-Path $installRoot 'database'), (Join-Path $installRoot 'uploads'), (Join-Path $installRoot 'exports'), $staging, $backup -Force | Out-Null
-if (-not (Test-Path $database)) {
-    & $pythonExe -c 'import sqlite3,sys; source=sqlite3.connect(sys.argv[1]); target=sqlite3.connect(sys.argv[2]); source.backup(target); target.close(); source.close()' $databaseSource $database
-    Assert-Exit 'Copy SQLite database consistently'
-}
+New-Item -ItemType Directory -Path $installRoot, (Join-Path $installRoot 'uploads'), (Join-Path $installRoot 'exports'), $staging, $backup -Force | Out-Null
 Copy-Source $backendSource $backendStage
 Copy-Source $frontendSource $frontendStage
 
@@ -156,7 +152,13 @@ $envLines = @(
     'APP_ENV=production',
     'APP_HOST=127.0.0.1',
     "APP_PORT=$($config.BackendPort)",
-    'DB_DRIVER=sqlite',
+    'DB_DRIVER=mysql',
+    'DB_ENGINE=mysql',
+    (Dotenv-Line 'DB_HOST' ([string]$secrets.db.host)),
+    "DB_PORT=$([int]$secrets.db.port)",
+    (Dotenv-Line 'DB_NAME' ([string]$secrets.db.name)),
+    (Dotenv-Line 'DB_USER' ([string]$secrets.db.user)),
+    (Dotenv-Line 'DB_PASSWORD' ([string]$secrets.db.password)),
     (Dotenv-Line 'FRONTEND_ORIGIN' ([string]$config.PublicOrigin)),
     (Dotenv-Line 'FRONTEND_URL' ([string]$config.PublicOrigin)),
     (Dotenv-Line 'JWT_SECRET_KEY' ([string]$secrets.JwtSecretKey)),
@@ -175,6 +177,10 @@ Push-Location $backendStage
 try {
     & $pythonExe -m venv .venv; Assert-Exit 'Create Python environment'
     & (Join-Path $backendStage '.venv\Scripts\python.exe') -m pip install -r requirements.txt; Assert-Exit 'Install backend dependencies'
+    & (Join-Path $backendStage '.venv\Scripts\python.exe') -c "from app.core.config import settings; assert settings.DB_DRIVER == 'mysql'; print('MySQL configuration accepted')"
+    Assert-Exit 'Validate backend MySQL configuration'
+    & (Join-Path $backendStage '.venv\Scripts\python.exe') -c "from sqlalchemy import text; from app.core.database import engine; connection=engine.connect(); print(connection.execute(text('SELECT 1')).scalar()); connection.close()"
+    Assert-Exit 'Connect to MySQL service'
 } finally { Pop-Location }
 Push-Location $frontendStage
 try {

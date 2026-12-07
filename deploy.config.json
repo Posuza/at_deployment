@@ -5,7 +5,6 @@
   "FrontendBranch": "main",
   "GitSync": true,
   "InstallRoot": "C:\\ESS\\ess_ta",
-  "DatabaseSource": "database/guts_ess_final.db",
   "PublicOrigin": null,
   "ListenPort": 9092,
   "BackendPort": 8212,
