@@ -1,15 +1,11 @@
 {
+  "Environment": "production",
   "BackendRepo": "https://github.com/Posuza/ESS_AT_BACKEND.git",
   "BackendBranch": "main",
   "FrontendRepo": "https://github.com/Posuza/ESS_AT_FRONTEND.git",
   "FrontendBranch": "main",
-  "GitSync": true,
   "InstallRoot": "C:\\ESS\\ess_ta",
   "PublicOrigin": null,
-  "ListenPort": 9092,
-  "BackendPort": 8212,
-  "BackendService": "ess-ta-backend",
-  "WorkerService": "ess-ta-report-worker",
-  "CaddyService": "ess-ta-caddy",
-  "CaddyExe": "C:\\Tools\\caddy\\caddy.exe"
+  "CaddyPort": 9092,
+  "BackendPort": 8212
 }

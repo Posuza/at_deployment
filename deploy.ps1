@@ -9,6 +9,13 @@ $secretsPath = Join-Path $here 'deploy.secrets.json'
 $config = Get-Content $configPath -Raw | ConvertFrom-Json
 $sourceRoot = Split-Path $here -Parent
 $installRoot = [IO.Path]::GetFullPath($config.InstallRoot)
+$environmentName = ([string]$config.Environment).Trim().ToLowerInvariant()
+if ($environmentName -notin @('production', 'development')) { throw 'Environment must be production or development' }
+$servicePrefix = if ($environmentName -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
+$backendService = "$servicePrefix-backend"
+$workerService = "$servicePrefix-report-worker"
+$caddyService = "$servicePrefix-caddy"
+$caddyExe = Join-Path $installRoot 'caddy\caddy.exe'
 $backendSource = Join-Path $sourceRoot 'backend'
 $frontendSource = Join-Path $sourceRoot 'frontend'
 $backend = Join-Path $installRoot 'backend'
@@ -82,22 +89,13 @@ function Wait-Health([string]$url) {
     throw "Health check failed: $url"
 }
 
-if ([int]$config.BackendPort -eq [int]$config.ListenPort) { throw 'BackendPort and ListenPort must differ' }
+if ([int]$config.BackendPort -eq [int]$config.CaddyPort) { throw 'BackendPort and CaddyPort must differ' }
 if ($config.PublicOrigin -and ($config.PublicOrigin -notmatch '^https?://[^/]+$' -or $config.PublicOrigin -match 'localhost|127\.0\.0\.1')) {
     throw 'PublicOrigin must be a browser reachable server origin without a trailing slash'
 }
-if ($config.GitSync) {
-    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'Git is required when GitSync is enabled' }
-}
-if (-not $config.GitSync) {
-    Assert-Path $backendSource 'Backend source'
-    Assert-Path $frontendSource 'Frontend source'
-    Assert-Path (Join-Path $backendSource 'requirements.txt') 'Python requirements'
-    Assert-Path (Join-Path $frontendSource 'package-lock.json') 'npm lockfile'
-}
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'Git is required' }
 if (-not $DryRun) {
     Assert-Path $secretsPath 'Deployment secrets'
-    Assert-Path $config.CaddyExe 'Caddy executable'
     if (-not (Get-Command servy-cli -ErrorAction SilentlyContinue)) { throw 'servy-cli is required' }
     $pythonCommand = Get-Command python -ErrorAction SilentlyContinue
     $npmCommand = Get-Command npm.cmd -ErrorAction SilentlyContinue
@@ -110,20 +108,18 @@ if (-not $DryRun) {
 Write-Host "Source: $sourceRoot"
 Write-Host "Install: $installRoot"
 Write-Host "Public origin: $(if ($config.PublicOrigin) { $config.PublicOrigin } else { 'chosen on the Windows server during deployment' })"
-Write-Host "API: 127.0.0.1:$($config.BackendPort); Caddy: :$($config.ListenPort)"
+Write-Host "API: 127.0.0.1:$($config.BackendPort); Caddy: :$($config.CaddyPort)"
 Write-Host 'Database: external MySQL service (connection read from deploy.secrets.json)'
 if ($DryRun) {
-    if ($config.GitSync) {
-        Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource
-        Sync-Repository ([string]$config.FrontendRepo) ([string]$config.FrontendBranch) $frontendSource
-    }
+    Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource
+    Sync-Repository ([string]$config.FrontendRepo) ([string]$config.FrontendBranch) $frontendSource
     Write-Host 'Dry run completed; no files, services, or database were changed.'
     exit 0
 }
 
 if (-not $config.PublicOrigin) {
     $serverHostName = [System.Net.Dns]::GetHostName()
-    $suggestedOrigin = "http://${serverHostName}:$($config.ListenPort)"
+    $suggestedOrigin = "http://${serverHostName}:$($config.CaddyPort)"
     $enteredOrigin = Read-Host "Public URL that users open [$suggestedOrigin]"
     $config.PublicOrigin = if ($enteredOrigin.Trim()) { $enteredOrigin.Trim().TrimEnd('/') } else { $suggestedOrigin }
 }
@@ -137,14 +133,18 @@ if ([string]$secrets.ReportExportQueueKey -match '^REPLACE_' -or ([string]$secre
 if (-not $secrets.db -or [string]$secrets.db.host -match '^REPLACE_|^$' -or [string]$secrets.db.name -match '^REPLACE_|^$' -or [string]$secrets.db.user -match '^REPLACE_|^$' -or [string]$secrets.db.password -match '^REPLACE_|^$' -or [int]$secrets.db.port -lt 1) {
     throw 'Set db.host, db.port, db.name, db.user, and db.password in deploy.secrets.json'
 }
-if ($config.GitSync) {
-    Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource
-    Sync-Repository ([string]$config.FrontendRepo) ([string]$config.FrontendBranch) $frontendSource
-}
+Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource
+Sync-Repository ([string]$config.FrontendRepo) ([string]$config.FrontendBranch) $frontendSource
 Assert-Path (Join-Path $backendSource 'requirements.txt') 'Python requirements'
 Assert-Path (Join-Path $frontendSource 'package-lock.json') 'npm lockfile'
 
-New-Item -ItemType Directory -Path $installRoot, (Join-Path $installRoot 'uploads'), (Join-Path $installRoot 'exports'), $staging, $backup -Force | Out-Null
+New-Item -ItemType Directory -Path $installRoot, (Join-Path $installRoot 'caddy'), (Join-Path $installRoot 'uploads'), (Join-Path $installRoot 'exports'), $staging, $backup -Force | Out-Null
+if (-not (Test-Path $caddyExe)) {
+    if (-not [Environment]::Is64BitOperatingSystem) { throw 'Automatic Caddy download requires 64-bit Windows' }
+    Invoke-WebRequest -Uri 'https://caddyserver.com/api/download?os=windows&arch=amd64' -OutFile $caddyExe -UseBasicParsing
+}
+& $caddyExe version
+Assert-Exit 'Validate Caddy executable'
 Copy-Source $backendSource $backendStage
 Copy-Source $frontendSource $frontendStage
 
@@ -198,7 +198,7 @@ $newCaddy = @"
 {
     admin off
 }
-:$($config.ListenPort) {
+:$($config.CaddyPort) {
     encode gzip
     handle /api/* {
         reverse_proxy 127.0.0.1:$($config.BackendPort)
@@ -218,10 +218,10 @@ $newCaddy = @"
 "@
 $candidateCaddy = Join-Path $staging 'Caddyfile'
 Write-Utf8 $candidateCaddy $newCaddy
-& $config.CaddyExe validate --config $candidateCaddy --adapter caddyfile
+& $caddyExe validate --config $candidateCaddy --adapter caddyfile
 Assert-Exit 'Validate Caddy configuration'
 
-$services = @([string]$config.CaddyService, [string]$config.WorkerService, [string]$config.BackendService)
+$services = @([string]$caddyService, [string]$workerService, [string]$backendService)
 try {
     foreach ($name in $services) {
         $service = Get-Service -Name $name -ErrorAction SilentlyContinue
@@ -257,15 +257,15 @@ Set-Location $InstallRoot
 & $CaddyExe run --config (Join-Path $InstallRoot 'Caddyfile') --adapter caddyfile
 exit $LASTEXITCODE
 '@
-    Ensure-Service ([string]$config.BackendService) (Join-Path $installRoot 'run-backend.ps1') "-InstallRoot `"$installRoot`" -Port $($config.BackendPort)"
-    Ensure-Service ([string]$config.WorkerService) (Join-Path $installRoot 'run-worker.ps1') "-InstallRoot `"$installRoot`""
-    Ensure-Service ([string]$config.CaddyService) (Join-Path $installRoot 'run-caddy.ps1') "-InstallRoot `"$installRoot`" -CaddyExe `"$($config.CaddyExe)`""
-    Start-Service -Name $config.BackendService
+    Ensure-Service ([string]$backendService) (Join-Path $installRoot 'run-backend.ps1') "-InstallRoot `"$installRoot`" -Port $($config.BackendPort)"
+    Ensure-Service ([string]$workerService) (Join-Path $installRoot 'run-worker.ps1') "-InstallRoot `"$installRoot`""
+    Ensure-Service ([string]$caddyService) (Join-Path $installRoot 'run-caddy.ps1') "-InstallRoot `"$installRoot`" -CaddyExe `"$($caddyExe)`""
+    Start-Service -Name $backendService
     Wait-Health "http://127.0.0.1:$($config.BackendPort)/health"
-    Start-Service -Name $config.WorkerService
-    if ((Get-Service -Name $config.WorkerService).Status -ne 'Running') { throw 'Report worker did not start' }
-    Start-Service -Name $config.CaddyService
-    Wait-Health "http://127.0.0.1:$($config.ListenPort)/api/health"
+    Start-Service -Name $workerService
+    if ((Get-Service -Name $workerService).Status -ne 'Running') { throw 'Report worker did not start' }
+    Start-Service -Name $caddyService
+    Wait-Health "http://127.0.0.1:$($config.CaddyPort)/api/health"
     Write-Host "Deployment healthy at $($config.PublicOrigin)" -ForegroundColor Green
     Write-Host "Backup: $backup"
 } catch {
@@ -280,7 +280,7 @@ exit $LASTEXITCODE
     if (Test-Path (Join-Path $backup 'frontend')) { Move-Item (Join-Path $backup 'frontend') $frontend }
     if ($null -ne $oldCaddyfile) { Write-Utf8 $caddyfile $oldCaddyfile }
     elseif (Test-Path $caddyfile) { Remove-Item $caddyfile -Force }
-    foreach ($name in @([string]$config.BackendService, [string]$config.WorkerService, [string]$config.CaddyService)) {
+    foreach ($name in @([string]$backendService, [string]$workerService, [string]$caddyService)) {
         if (Get-Service -Name $name -ErrorAction SilentlyContinue) { Start-Service -Name $name -ErrorAction SilentlyContinue }
     }
     throw $failure
