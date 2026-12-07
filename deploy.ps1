@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
-param([switch]$DryRun, [switch]$Status, [switch]$TestSQLite, [switch]$Apply, [switch]$Rollback,
+param([switch]$DryRun, [switch]$Status, [switch]$TestSQLite, [switch]$Apply, [switch]$Rollback, [ValidateSet('production','development','test')][string]$Environment,
     [ValidateSet('Deploy','Frontend','Backend','Caddy')][string]$Mode = 'Deploy')
 
 $ErrorActionPreference = 'Stop'
@@ -43,17 +43,34 @@ if ($Mode -ne 'Deploy') {
 }
 
 $here = $PSScriptRoot
-$configPath = Join-Path $here 'deploy.config.json'
-$secretsPath = Join-Path $here 'deploy.secrets.json'
+$profile = if ($Environment -and $Environment -ne 'production') { ".$Environment" } else { '' }
+$configPath = Join-Path $here "deploy$profile.config.json"
+$secretsPath = Join-Path $here "deploy$profile.secrets.json"
+$profileArgs = @()
+if ($Environment) { $profileArgs = @('-Environment', $Environment) }
 $config = Get-Content $configPath -Raw | ConvertFrom-Json
 $sourceRoot = Split-Path $here -Parent
 $installRoot = [IO.Path]::GetFullPath($config.InstallRoot)
 if ([IO.Path]::GetFullPath($PSCommandPath) -eq (Join-Path $installRoot 'deploy.ps1')) { throw 'Run deployment from the source deployment directory' }
 $environmentName = ([string]$config.Environment).Trim().ToLowerInvariant()
-if ($environmentName -notin @('production', 'development')) { throw 'Environment must be production or development' }
-if ($TestSQLite -and $environmentName -ne 'development') { throw 'TestSQLite is restricted to development' }
+if ($environmentName -notin @('production', 'development', 'test')) { throw 'Environment must be production, development or test' }
+if ($Environment -and $Environment -ne $environmentName) { throw 'Selected environment does not match configuration' }
+if ($TestSQLite -and $environmentName -eq 'production') { throw 'TestSQLite is restricted to non-production' }
 $dbDriver = if ($TestSQLite) { 'sqlite' } else { 'mysql' }
-$servicePrefix = if ($environmentName -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
+$servicePrefix = switch ($environmentName) { 'development' { 'ess-ta-dev' } 'test' { 'ess-ta-test' } default { 'ess-ta' } }
+if ($config.ServicePrefix -and [string]$config.ServicePrefix -ne $servicePrefix) { throw 'ServicePrefix must match the selected environment' }
+if ($Environment -and $environmentName -ne 'production') {
+    $sourceRoot = Join-Path $here "sources-$environmentName"
+    $production = Get-Content (Join-Path $here 'deploy.config.json') -Raw | ConvertFrom-Json
+    $prodRoot = [IO.Path]::GetFullPath([string]$production.InstallRoot).TrimEnd('\')
+    $candidateRoot = $installRoot.TrimEnd('\')
+    if ($candidateRoot -eq $prodRoot -or $candidateRoot.StartsWith($prodRoot+'\',[StringComparison]::OrdinalIgnoreCase) -or $prodRoot.StartsWith($candidateRoot+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Non-production installation must be separate from production' }
+    $prodMedia = [IO.Path]::GetFullPath([string]$production.MediaStoragePath).TrimEnd('\')
+    $candidateMedia = [IO.Path]::GetFullPath([string]$config.MediaStoragePath).TrimEnd('\')
+    if ($candidateMedia -eq $prodMedia -or $candidateMedia.StartsWith($prodMedia+'\',[StringComparison]::OrdinalIgnoreCase) -or $prodMedia.StartsWith($candidateMedia+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Non-production media must be separate from production' }
+    $prodPorts = @($production.FrontendPort,$production.BackendPort,$production.CaddyPort,$production.CaddyAdminPort)
+    if (@(@($config.FrontendPort,$config.BackendPort,$config.CaddyPort,$config.CaddyAdminPort) | Where-Object { $_ -in $prodPorts }).Count) { throw 'Non-production ports must not overlap production' }
+}
 $frontendService = "$servicePrefix-frontend"
 $backendService = "$servicePrefix-backend"
 $workerService = "$servicePrefix-report-worker"
@@ -259,15 +276,15 @@ function Show-DeploymentMenu {
             switch (Read-Host 'Select an option') {
                 '1' {
                     if (Test-Path (Join-Path $installRoot 'runtime.config.json')) { Write-Warning 'Already installed; use Update (2)'; break }
-                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Apply
+                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @profileArgs -Apply
                     Assert-Exit 'Installation'
                 }
                 '2' {
                     if (!(Test-Path (Join-Path $installRoot 'runtime.config.json'))) { Write-Warning 'Not installed; use Initial installation (1)'; break }
-                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Apply
+                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @profileArgs -Apply
                     Assert-Exit 'Update'
                 }
-                '4' { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Status }
+                '4' { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @profileArgs -Status }
                 '5' { Start-AttendanceServices; Test-DeploymentHealth }
                 '6' { Stop-AttendanceServices }
                 '7' { Stop-AttendanceServices; Start-AttendanceServices; Test-DeploymentHealth }
@@ -337,6 +354,11 @@ if ($config.FrontendPublicUrl -notmatch '^https?://[^/]+$' -or $config.FrontendP
 }
 
 $secrets = Get-Content $secretsPath -Raw | ConvertFrom-Json
+if ($Environment -and $environmentName -ne 'production' -and !$TestSQLite -and (Test-Path (Join-Path $here 'deploy.secrets.json'))) {
+    $productionSecrets = Get-Content (Join-Path $here 'deploy.secrets.json') -Raw | ConvertFrom-Json
+    if ($secrets.db.name -eq $productionSecrets.db.name) { throw 'Non-production must use a different database name' }
+    if ($secrets.JwtSecretKey -eq $productionSecrets.JwtSecretKey) { throw 'Non-production must use a different JWT secret' }
+}
 if ([string]$secrets.JwtSecretKey -match '^REPLACE_' -or ([string]$secrets.JwtSecretKey).Length -lt 32) { throw 'Set a unique JwtSecretKey of at least 32 characters' }
 if ([string]$secrets.ReportExportQueueKey -match '^REPLACE_' -or ([string]$secrets.ReportExportQueueKey).Length -lt 16) { throw 'Set a unique ReportExportQueueKey of at least 16 characters' }
 if (-not $TestSQLite -and (-not $secrets.db -or [string]$secrets.db.host -match '^REPLACE_|^$' -or [string]$secrets.db.name -match '^REPLACE_|^$' -or [string]$secrets.db.user -match '^REPLACE_|^$' -or [string]$secrets.db.password -match '^REPLACE_|^$' -or [int]$secrets.db.port -lt 1)) {
