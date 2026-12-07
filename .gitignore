@@ -3,3 +3,7 @@ deploy.secrets.json
 .DS_Store
 .DS_Store
 .DS_Store
+
+deploy.*.secrets.json
+sources-development/
+sources-test/
