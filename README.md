@@ -36,9 +36,11 @@ The script writes the external MySQL connection settings into the generated back
 
    If execution policy blocks the script, use `powershell.exe -ExecutionPolicy Bypass -File .\deploy.ps1`.
 
-The script copies source to a staging folder, generates `backend/.env` with MySQL credentials and the server's `FRONTEND_ORIGIN` and `FRONTEND_URL`, generates `frontend/.env.production` with `VITE_API_BASE_URL=same-origin`, installs Python and npm dependencies, checks the MySQL connection, builds the frontend, validates Caddy, stops existing services, swaps in the new code, and checks `/health` and `/api/health`. The backend binds to `127.0.0.1` **on the server**; browsers reach it through Caddy at `PublicOrigin`. On a swap or health failure the script restores the previous backend, frontend, and Caddyfile. It keeps the previous code in a dated backup folder after success. Back up the external database and local uploads separately.
+The script copies source to a staging folder, generates `backend/.env` with MySQL credentials and the server's `FRONTEND_ORIGIN` and `FRONTEND_URL`, generates `frontend/.env.production` with `VITE_API_BASE_URL=same-origin`, installs Python and npm dependencies, checks the MySQL connection, builds the frontend, validates Caddy, stops existing services, swaps in the new code, and checks `/health` and `/api/health`. The backend binds to `127.0.0.1` **on the server**; browsers reach it through Caddy at `PublicOrigin`. On a swap or health failure the script restores the previous backend, frontend, and Caddyfile. It keeps the previous code in a dated backup folder after success. Back up the external database and local uploads separately. The deployer excludes database files from staging, preserves existing backend uploads in the persistent install-root uploads directory, and creates a Windows junction from backend/uploads. It recreates the Python virtual environment at its final path. Rollback also restores service runner scripts and attempts to restore the original running-service set. Existing service registrations are retained; changing ports or executable paths requires reviewing existing Servy service parameters.
 
 ## Verify
+
+Run `.\deploy.ps1 -Status` to inspect the three services and the backend, proxy API, and frontend HTTP endpoints. Windows administrator access is required. A live Windows deployment test is required before production use.
 
 ```powershell
 Get-Service ess-ta-backend, ess-ta-report-worker, ess-ta-caddy
