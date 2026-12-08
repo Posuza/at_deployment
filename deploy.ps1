@@ -1,6 +1,7 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
 param([switch]$DryRun, [switch]$Status,
+    [ValidateSet('production','development')][string]$Environment = 'production',
     [ValidateSet('Deploy','Frontend','Backend','Worker','Caddy')][string]$Mode = 'Deploy')
 
 $ErrorActionPreference = 'Stop'
@@ -47,14 +48,19 @@ if ($Mode -ne 'Deploy') {
 }
 
 $here = $PSScriptRoot
-$configPath = Join-Path $here 'deploy.config.json'
-$secretsPath = Join-Path $here 'deploy.secrets.json'
+$configPath = Join-Path $here "$Environment.config.json"
+$secretsPath = Join-Path $here "$Environment.secrets.json"
+# Preserve existing production credentials on upgrade; never reuse them for development.
+if ($Environment -eq 'production' -and -not (Test-Path -LiteralPath $secretsPath)) {
+    $secretsPath = Join-Path $here 'deploy.secrets.json'
+}
 $config = Get-Content $configPath -Raw | ConvertFrom-Json
 $sourceRoot = Split-Path $here -Parent
+if ($Environment -eq 'development') { $sourceRoot = Join-Path $sourceRoot 'ess-ta-development-source' }
 $installRoot = [IO.Path]::GetFullPath($config.InstallRoot)
 if ([IO.Path]::GetFullPath($PSCommandPath) -eq (Join-Path $installRoot 'deploy.ps1')) { throw 'Run deployment from the source deployment directory' }
 $environmentName = ([string]$config.Environment).Trim().ToLowerInvariant()
-if ($environmentName -notin @('production', 'development')) { throw 'Environment must be production or development' }
+if ($environmentName -ne $Environment) { throw "Configuration environment does not match requested environment: $Environment" }
 $servicePrefix = if ($environmentName -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
 $frontendService = "$servicePrefix-frontend"
 $backendService = "$servicePrefix-backend"
