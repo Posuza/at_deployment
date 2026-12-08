@@ -1,0 +1,15 @@
+{
+  "Environment": "development",
+  "FrontendRepo": "https://github.com/Posuza/ESS_AT_FRONTEND.git",
+  "FrontendBranch": "development",
+  "BackendRepo": "https://github.com/Posuza/ESS_AT_BACKEND.git",
+  "BackendBranch": "development",
+  "FrontendPort": 3213,
+  "BackendPort": 8213,
+  "CaddyPort": 9093,
+  "CaddyAdminPort": 2023,
+  "ApiPrefix": "/api",
+  "FrontendPublicUrl": "http://localhost:9093",
+  "MediaStoragePath": "C:\\ESS\\Ess_TA_DEV\\at_image",
+  "InstallRoot": "C:\\ESS\\Ess_TA_DEV"
+}
