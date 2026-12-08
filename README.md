@@ -4,7 +4,7 @@ Three Servy services: frontend (Node static SPA server), backend (FastAPI), Cadd
 
 Prerequisites: elevated Windows PowerShell 5.1, Git, Python, Node/npm, Servy CLI, internet for dependencies and Caddy download, prepared external MySQL schema. The script clones/fast-forwards clean production source checkouts in the parent directory; development uses a separate ess-ta-development-source subdirectory. No GitSync option. Set FrontendPublicUrl or enter it at deployment. For development use a separate install root, storage path, database and ports.
 
-Edit the single flat `deploy.config.json` and `deploy.secrets.json`. Copy only one complete object from `deploy.config.example.json` (a copy/paste reference, not parseable JSON). The active `Environment` and all repository, branch, port, path and database values come from the active config. The secrets file supplies database and SMTP credentials. The installer generates a JWT signing key on first installation and preserves the installed backend key on updates. Never commit real credentials.
+Edit the single flat `deploy.config.json` and `deploy.secrets.json`. Copy only one complete object from `deploy.config.example.json` (a copy/paste reference, not parseable JSON). The active `Environment` and all repository, branch, port and path values come from the active config. The secrets file supplies all database settings (including db.name) and nested SMTP settings. The installer generates a JWT signing key on first installation and preserves the installed backend key on updates. Never commit real credentials.
 
 ```powershell
 .\deploy.ps1 -DryRun
@@ -29,7 +29,7 @@ Run `.\deploy.ps1` in elevated Windows PowerShell. The menu reads the active env
 ## Files to edit
 
 - `deploy.config.json`: one active, valid JSON object. Default template is production. For development, copy the development example instead and supply the appropriate values.
-- `deploy.secrets.json`: one active flat secrets object. Keep it private. JWT signing keys are stored in the installed backend .env and preserved verbatim on updates, including previously derived development keys. Back up this file securely. The retired patrol report queue key is no longer required by deployment. Older local secrets files can retain legacy fields; they are not required or prompted.
+- `deploy.secrets.json`: one active secrets object with db and smtp sections. Keep it private. JWT signing keys are stored in the installed backend .env and preserved verbatim on updates, including previously derived development keys. Back up this file securely. The retired patrol report queue key is no longer required by deployment. Older local secrets files must be migrated: move DatabaseName from deploy.config.json to db.name, and move SmtpHost/SmtpPort/SmtpUser/SmtpPassword/EmailFrom to smtp.host/port/user/pass/from. SMTP is optional; clear its credential values if unused.
 - `deploy.config.example.json`: two commented copy/paste reference objects; deliberately not valid standalone JSON. Never parsed by the installer.
 - `deploy.secrets.example.json`: reference only.
 

@@ -73,9 +73,9 @@ function Get-DeploymentConfig {
     $cfg = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
     if ($cfg.PSObject.Properties['production'] -or $cfg.PSObject.Properties['development']) { throw 'Old nested config: back it up and retain only the desired environment object as deploy.config.json' }
     if ($cfg.Environment -notin @('production','development')) { throw 'Set Environment to production or development in deploy.config.json' }
-    foreach ($key in @('FrontendRepo','FrontendBranch','BackendRepo','BackendBranch','InstallRoot','MediaStoragePath','ApiPrefix','FrontendPort','BackendPort','CaddyPort','CaddyAdminPort','DatabaseName','FrontendPublicUrl')) {
+    foreach ($key in @('FrontendRepo','FrontendBranch','BackendRepo','BackendBranch','InstallRoot','MediaStoragePath','ApiPrefix','FrontendPort','BackendPort','CaddyPort','CaddyAdminPort','FrontendPublicUrl')) {
         if (-not $cfg.PSObject.Properties[$key]) { throw "Missing configuration property: $key" }
-        if ($key -notin @('FrontendPublicUrl','DatabaseName') -and -not [string]$cfg.$key) { throw "Missing configuration value: $key" }
+        if ($key -notin @('FrontendPublicUrl') -and -not [string]$cfg.$key) { throw "Missing configuration value: $key" }
     }
     return $cfg
 }
@@ -94,7 +94,7 @@ function Assert-ConfigIsolation($candidate) {
 }
 function Edit-DeploymentConfig($cfg, [string]$path, [string]$envName) {
     Write-Host "Configure $envName (Enter keeps current values)" -ForegroundColor Cyan
-    foreach ($key in @('FrontendRepo','FrontendBranch','BackendRepo','BackendBranch','DatabaseName')) { $cfg.$key = Read-Setting $key ([string]$cfg.$key) -Required }
+    foreach ($key in @('FrontendRepo','FrontendBranch','BackendRepo','BackendBranch')) { $cfg.$key = Read-Setting $key ([string]$cfg.$key) -Required }
     $oldRoot = [string]$cfg.InstallRoot
     $cfg.InstallRoot = Read-Setting 'Install root' $oldRoot -Required
     $defaultMedia = [string]$cfg.MediaStoragePath
@@ -113,14 +113,15 @@ function Initialize-DeploymentSecrets([string]$path, [string]$envName, [switch]$
     if (-not (Test-Path -LiteralPath $path)) { throw 'Missing deploy.secrets.json; copy the secrets example first' }
     $section = Get-Content $path -Raw | ConvertFrom-Json
     if ($section.PSObject.Properties['production'] -or $section.PSObject.Properties['development']) { throw 'Old nested secrets format detected. Copy your chosen credentials into the new flat deploy.secrets.json structure; original file has not been changed.' }
+    if ($section.PSObject.Properties['SmtpHost'] -or $section.PSObject.Properties['SmtpPort'] -or $section.PSObject.Properties['SmtpUser'] -or $section.PSObject.Properties['SmtpPassword'] -or $section.PSObject.Properties['EmailFrom']) { throw 'Old SMTP format: back up deploy.secrets.json and move SMTP values into the smtp object; move DatabaseName from deploy.config.json into db.name' }
     $valid = $section -and $section.db -and [int]$section.db.port -ge 1 -and [int]$section.db.port -le 65535
-    if ($valid) { foreach ($key in @('host','user','password')) { if (-not $section.db.$key -or $section.db.$key -match '^REPLACE_') { $valid = $false } } }
+    if ($valid) { foreach ($key in @('host','name','user','password')) { if (-not $section.db.$key -or $section.db.$key -match '^REPLACE_') { $valid = $false } } }
     if ($valid -and -not $Edit) { return }
     if ($NoPrompt) { throw "Missing or incomplete $envName credentials in deploy.secrets.json; run with -ConfigureSecrets first" }
     if (-not $section) { throw 'Invalid deploy.secrets.json' }
-    if (-not $section.db) { $section | Add-Member -NotePropertyName db -NotePropertyValue ([pscustomobject]@{host='';port=3306;user='';password=''}) -Force }
+    if (-not $section.db) { $section | Add-Member -NotePropertyName db -NotePropertyValue ([pscustomobject]@{host='';port=3306;name='';user='';password=''}) -Force }
     Write-Host "Configure $envName database and secrets (Enter keeps saved values)" -ForegroundColor Cyan
-    foreach ($key in @('host','port','user')) {
+    foreach ($key in @('host','port','name','user')) {
         $old = [string]$section.db.$key
         if ($old -match '^REPLACE_') { $old = '' }
         $section.db | Add-Member -NotePropertyName $key -NotePropertyValue (Read-Setting "Database $key" $old -Required) -Force
@@ -128,12 +129,13 @@ function Initialize-DeploymentSecrets([string]$path, [string]$envName, [switch]$
     $section.db.port = [int]$section.db.port
     if ($section.db.port -lt 1 -or $section.db.port -gt 65535) { throw 'Invalid database port' }
     $section.db | Add-Member -NotePropertyName password -NotePropertyValue (Read-Setting 'Database password' ([string]$section.db.password) -Secret -Required) -Force
-    foreach ($key in @('SmtpHost','SmtpPort','SmtpUser','SmtpPassword','EmailFrom')) {
-        $old = [string]$section.$key
+    if (-not $section.smtp) { $section | Add-Member -NotePropertyName smtp -NotePropertyValue ([pscustomobject]@{host='smtp.gmail.com';port=587;user='';pass='';from=''}) -Force }
+    foreach ($key in @('host','port','user','pass','from')) {
+        $old = [string]$section.smtp.$key
         if ($old -match '^REPLACE_') { $old = '' }
-        $v = if ($key -eq 'SmtpPassword') { Read-Setting $key $old -Secret } else { Read-Setting $key $old }
-        if ($key -eq 'SmtpPort') { $v = [int]$v }
-        $section | Add-Member -NotePropertyName $key -NotePropertyValue $v -Force
+        $v = if ($key -eq 'pass') { Read-Setting 'SMTP password' $old -Secret } else { Read-Setting "SMTP $key" $old }
+        if ($key -eq 'port') { $v = [int]$v }
+        $section.smtp | Add-Member -NotePropertyName $key -NotePropertyValue $v -Force
     }
     # Retain a legacy JWT value in an existing local secrets file until deployment can migrate it.
     Save-LocalJson $path $section
@@ -262,17 +264,11 @@ if (-not ($DryRun -or $Status)) {
     }
     $review = Get-Content $secretsPath -Raw | ConvertFrom-Json
     $selected = $review
-    $dbName = [string]$config.DatabaseName
-    if (-not $dbName -or $dbName -match '^REPLACE_') {
-        if ($NonInteractive) { throw 'Set DatabaseName in the selected environment config' }
-        $dbName = Read-Setting "Database name for $Environment" '' -Required
-        $config | Add-Member -NotePropertyName DatabaseName -NotePropertyValue $dbName -Force
-    }
     Write-Host "Environment: $Environment"
     Write-Host "Install root: $($config.InstallRoot)"
     Write-Host "Public URL: $($config.FrontendPublicUrl)"
     Write-Host "Database host: $($selected.db.host):$($selected.db.port)"
-    Write-Host "Database name: $($config.DatabaseName)"
+    Write-Host "Database name: $($selected.db.name)"
     Write-Host "Database user: $($selected.db.user)"
     Write-Host 'Database password and signing keys: hidden'
     if (-not $NonInteractive) {
@@ -456,8 +452,8 @@ if ($config.FrontendPublicUrl -notmatch '^https?://[^/]+$' -or $config.FrontendP
 }
 
 $secrets = Get-Content $secretsPath -Raw | ConvertFrom-Json
-if (-not $secrets.db -or [string]$secrets.db.host -match '^REPLACE_|^$' -or [string]$config.DatabaseName -match '^REPLACE_|^$' -or [string]$secrets.db.user -match '^REPLACE_|^$' -or [string]$secrets.db.password -match '^REPLACE_|^$' -or [int]$secrets.db.port -lt 1) {
-    throw 'Set db.host, db.port, db.user, and db.password in deploy.secrets.json and DatabaseName in the selected config'
+if (-not $secrets.db -or [string]$secrets.db.host -match '^REPLACE_|^$' -or [string]$secrets.db.name -match '^REPLACE_|^$' -or [string]$secrets.db.user -match '^REPLACE_|^$' -or [string]$secrets.db.password -match '^REPLACE_|^$' -or [int]$secrets.db.port -lt 1 -or [int]$secrets.db.port -gt 65535) {
+    throw 'Set db.host, db.port, db.name, db.user, and db.password in deploy.secrets.json'
 }
 Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource
 Sync-Repository ([string]$config.FrontendRepo) ([string]$config.FrontendBranch) $frontendSource
@@ -494,6 +490,15 @@ if (Test-Path -LiteralPath $installedEnv) {
     $jwtLine = Dotenv-Line 'JWT_SECRET_KEY' $jwtKey
 }
 
+# SMTP is optional; template placeholders must not become live credentials.
+$smtp = @{}
+foreach ($key in @('host','user','pass','from')) {
+    $value = [string]$secrets.smtp.$key
+    $smtp[$key] = if ($value -match '^REPLACE_') { '' } else { $value }
+}
+$smtpPort = if ($secrets.smtp.port) { [int]$secrets.smtp.port } else { 587 }
+if ($smtpPort -lt 1 -or $smtpPort -gt 65535) { throw 'Invalid smtp.port in deploy.secrets.json' }
+if (-not $smtp.user -and -not $smtp.pass -and -not $smtp.from) { $smtp.host = '' }
 $envLines = @(
     "APP_ENV=$environmentName",
     'APP_HOST=127.0.0.1',
@@ -502,17 +507,17 @@ $envLines = @(
     'DB_ENGINE=mysql',
     (Dotenv-Line 'DB_HOST' ([string]$secrets.db.host)),
     "DB_PORT=$([int]$secrets.db.port)",
-    (Dotenv-Line 'DB_NAME' ([string]$config.DatabaseName)),
+    (Dotenv-Line 'DB_NAME' ([string]$secrets.db.name)),
     (Dotenv-Line 'DB_USER' ([string]$secrets.db.user)),
     (Dotenv-Line 'DB_PASSWORD' ([string]$secrets.db.password)),
     (Dotenv-Line 'FRONTEND_ORIGIN' ([string]$config.FrontendPublicUrl)),
     (Dotenv-Line 'FRONTEND_URL' ([string]$config.FrontendPublicUrl)),
     $jwtLine,
-    (Dotenv-Line 'SMTP_HOST' ([string]$secrets.SmtpHost)),
-    "SMTP_PORT=$([int]$secrets.SmtpPort)",
-    (Dotenv-Line 'SMTP_USER' ([string]$secrets.SmtpUser)),
-    (Dotenv-Line 'SMTP_PASS' ([string]$secrets.SmtpPassword)),
-    (Dotenv-Line 'EMAIL_FROM' ([string]$secrets.EmailFrom)),
+    (Dotenv-Line 'SMTP_HOST' ([string]$smtp.host)),
+    "SMTP_PORT=$smtpPort",
+    (Dotenv-Line 'SMTP_USER' ([string]$smtp.user)),
+    (Dotenv-Line 'SMTP_PASS' ([string]$smtp.pass)),
+    (Dotenv-Line 'EMAIL_FROM' ([string]$smtp.from)),
     (Dotenv-Line 'REPORT_EXPORT_ROOT' (Join-Path $installRoot 'exports'))
 )
 Write-Utf8 (Join-Path $backendStage '.env') ($envLines -join "`n")
