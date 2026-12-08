@@ -76,7 +76,7 @@ function Get-DefaultConfig([string]$envName) {
         Environment=$envName; FrontendRepo='https://github.com/Posuza/ESS_AT_FRONTEND.git'; FrontendBranch=$branch
         BackendRepo='https://github.com/Posuza/ESS_AT_BACKEND.git'; BackendBranch=$branch
         FrontendPort=(3212+$offset); BackendPort=(8212+$offset); CaddyPort=(9092+$offset); CaddyAdminPort=(2022+$offset)
-        ApiPrefix='/api'; FrontendPublicUrl=$null; MediaStoragePath=(Join-Path $root 'at_image'); InstallRoot=$root
+        ApiPrefix='/api'; DatabaseName="REPLACE_$($envName.ToUpper())_DB_NAME"; FrontendPublicUrl=$null; MediaStoragePath=(Join-Path $root 'at_image'); InstallRoot=$root
     }
 }
 function Assert-ConfigIsolation($candidate, [string]$envName) {
@@ -137,29 +137,18 @@ function Edit-DeploymentConfig($cfg, [string]$path, [string]$envName) {
     Save-LocalJson $path $cfg
     Write-Host "Configuration saved: $path" -ForegroundColor Green
 }
-function Assert-SecretIsolation($doc) {
-    $p = $doc.production
-    $d = $doc.development
-    if ($p -and $d -and $p.db -and $d.db) {
-        if ([string]$p.db.host -eq [string]$d.db.host -and [int]$p.db.port -eq [int]$d.db.port -and [string]$p.db.name -eq [string]$d.db.name) { throw 'Production and development cannot use the same configured database' }
-        if (($p.JwtSecretKey -and $p.JwtSecretKey -notmatch '^REPLACE_' -and $p.JwtSecretKey -eq $d.JwtSecretKey) -or ($p.ReportExportQueueKey -and $p.ReportExportQueueKey -notmatch '^REPLACE_' -and $p.ReportExportQueueKey -eq $d.ReportExportQueueKey)) { throw 'Production and development must use different signing and queue keys' }
-    }
-}
 function Initialize-DeploymentSecrets([string]$path, [string]$envName, [switch]$Edit, [switch]$NoPrompt) {
     $example = Get-Content (Join-Path $PSScriptRoot 'deploy.secrets.example.json') -Raw | ConvertFrom-Json
-    $doc = if (Test-Path $path) { Get-Content $path -Raw | ConvertFrom-Json } else { [pscustomobject]@{} }
-    $flat = $doc.PSObject.Properties['db'] -and -not $doc.PSObject.Properties['production'] -and -not $doc.PSObject.Properties['development']
-    if ($flat) { $doc = [pscustomobject]@{production=$doc} }
-    $property = $doc.PSObject.Properties[$envName]
-    $section = if ($property -and $property.Value) { $property.Value } else { $null }
+    $section = if (Test-Path $path) { Get-Content $path -Raw | ConvertFrom-Json } else { $example }
+    if ($section.PSObject.Properties['production'] -or $section.PSObject.Properties['development']) { throw 'Old nested secrets format detected. Copy your chosen credentials into the new flat deploy.secrets.json structure; original file has not been changed.' }
     $valid = $section -and $section.db -and ([string]$section.JwtSecretKey).Length -ge 32 -and ([string]$section.ReportExportQueueKey).Length -ge 16 -and $section.JwtSecretKey -notmatch '^REPLACE_' -and $section.ReportExportQueueKey -notmatch '^REPLACE_' -and [int]$section.db.port -ge 1 -and [int]$section.db.port -le 65535
-    if ($valid) { foreach ($key in @('host','name','user','password')) { if (-not $section.db.$key -or $section.db.$key -match '^REPLACE_') { $valid = $false } } }
-    if ($valid -and -not $Edit) { Assert-SecretIsolation $doc; return }
+    if ($valid) { foreach ($key in @('host','user','password')) { if (-not $section.db.$key -or $section.db.$key -match '^REPLACE_') { $valid = $false } } }
+    if ($valid -and -not $Edit) { return }
     if ($NoPrompt) { throw "Missing or incomplete $envName credentials in deploy.secrets.json; run with -ConfigureSecrets first" }
-    if (-not $section) { $section = $example.PSObject.Properties[$envName].Value }
-    if (-not $section.db) { $section | Add-Member -NotePropertyName db -NotePropertyValue $example.PSObject.Properties[$envName].Value.db -Force }
+    if (-not $section) { $section = $example }
+    if (-not $section.db) { $section | Add-Member -NotePropertyName db -NotePropertyValue $example.db -Force }
     Write-Host "Configure $envName database and secrets (Enter keeps saved values)" -ForegroundColor Cyan
-    foreach ($key in @('host','port','name','user')) {
+    foreach ($key in @('host','port','user')) {
         $old = [string]$section.db.$key
         if ($old -match '^REPLACE_') { $old = '' }
         $section.db | Add-Member -NotePropertyName $key -NotePropertyValue (Read-Setting "Database $key" $old -Required) -Force
@@ -178,9 +167,7 @@ function Initialize-DeploymentSecrets([string]$path, [string]$envName, [switch]$
         if ($key -eq 'SmtpPort') { $v = [int]$v }
         $section | Add-Member -NotePropertyName $key -NotePropertyValue $v -Force
     }
-    $doc | Add-Member -NotePropertyName $envName -NotePropertyValue $section -Force
-    Assert-SecretIsolation $doc
-    Save-LocalJson $path $doc
+    Save-LocalJson $path $section
     Write-Host 'Secrets saved locally (values hidden).' -ForegroundColor Green
 }
 function Invoke-MenuChild([string]$envName, [string[]]$arguments) {
@@ -313,12 +300,24 @@ if (-not ($DryRun -or $Status)) {
         Initialize-DeploymentSecrets $secretsPath $Environment -NoPrompt
     }
     $review = Get-Content $secretsPath -Raw | ConvertFrom-Json
-    $selected = if ($review.PSObject.Properties[$Environment]) { $review.PSObject.Properties[$Environment].Value } else { $review }
+    $selected = $review
+    $dbName = [string]$config.DatabaseName
+    if (-not $dbName -or $dbName -match '^REPLACE_') {
+        if ($NonInteractive) { throw 'Set DatabaseName in the selected environment config' }
+        $dbName = Read-Setting "Database name for $Environment" '' -Required
+        $config | Add-Member -NotePropertyName DatabaseName -NotePropertyValue $dbName -Force
+    }
+    $otherEnvironment = if ($Environment -eq 'production') { 'development' } else { 'production' }
+    $otherPath = Join-Path $here "$otherEnvironment.config.json"
+    if (Test-Path $otherPath) {
+        $otherConfig = Get-Content $otherPath -Raw | ConvertFrom-Json
+        if ($dbName -eq [string]$otherConfig.DatabaseName) { throw 'Production and development database names must differ' }
+    }
     Write-Host "Environment: $Environment"
     Write-Host "Install root: $($config.InstallRoot)"
     Write-Host "Public URL: $($config.FrontendPublicUrl)"
     Write-Host "Database host: $($selected.db.host):$($selected.db.port)"
-    Write-Host "Database name: $($selected.db.name)"
+    Write-Host "Database name: $($config.DatabaseName)"
     Write-Host "Database user: $($selected.db.user)"
     Write-Host 'Database password and signing keys: hidden'
     if (-not $NonInteractive) {
@@ -501,31 +500,11 @@ if ($config.FrontendPublicUrl -notmatch '^https?://[^/]+$' -or $config.FrontendP
     throw 'FrontendPublicUrl must be a browser reachable server origin without a trailing slash'
 }
 
-$secretsDocument = Get-Content $secretsPath -Raw | ConvertFrom-Json
-Assert-SecretIsolation $secretsDocument
-if ($secretsDocument.PSObject.Properties['production'] -or $secretsDocument.PSObject.Properties['development']) {
-    $section = $secretsDocument.PSObject.Properties[$Environment]
-    if (-not $section -or -not $section.Value) { throw "Missing $Environment section in deploy.secrets.json" }
-    $secrets = $section.Value
-    if ($Environment -eq 'development' -and $secretsDocument.production -and $secretsDocument.production.db -and $secrets.db) {
-        $prodDb = $secretsDocument.production.db
-        if ([string]$prodDb.host -eq [string]$secrets.db.host -and [int]$prodDb.port -eq [int]$secrets.db.port -and [string]$prodDb.name -eq [string]$secrets.db.name) {
-            throw 'Development and production cannot use the same configured database'
-        }
-        if ($secretsDocument.production.JwtSecretKey -eq $secrets.JwtSecretKey -or $secretsDocument.production.ReportExportQueueKey -eq $secrets.ReportExportQueueKey) {
-            throw 'Development and production must use different signing and report queue keys'
-        }
-    }
-} elseif ($Environment -eq 'production') {
-    # Backward compatible with the original flat production credentials file.
-    $secrets = $secretsDocument
-} else {
-    throw 'Development requires a development section in deploy.secrets.json; do not reuse flat production credentials'
-}
+$secrets = Get-Content $secretsPath -Raw | ConvertFrom-Json
 if ([string]$secrets.JwtSecretKey -match '^REPLACE_' -or ([string]$secrets.JwtSecretKey).Length -lt 32) { throw 'Set a unique JwtSecretKey of at least 32 characters' }
 if ([string]$secrets.ReportExportQueueKey -match '^REPLACE_' -or ([string]$secrets.ReportExportQueueKey).Length -lt 16) { throw 'Set a unique ReportExportQueueKey of at least 16 characters' }
-if (-not $secrets.db -or [string]$secrets.db.host -match '^REPLACE_|^$' -or [string]$secrets.db.name -match '^REPLACE_|^$' -or [string]$secrets.db.user -match '^REPLACE_|^$' -or [string]$secrets.db.password -match '^REPLACE_|^$' -or [int]$secrets.db.port -lt 1) {
-    throw 'Set db.host, db.port, db.name, db.user, and db.password in deploy.secrets.json'
+if (-not $secrets.db -or [string]$secrets.db.host -match '^REPLACE_|^$' -or [string]$config.DatabaseName -match '^REPLACE_|^$' -or [string]$secrets.db.user -match '^REPLACE_|^$' -or [string]$secrets.db.password -match '^REPLACE_|^$' -or [int]$secrets.db.port -lt 1) {
+    throw 'Set db.host, db.port, db.user, and db.password in deploy.secrets.json and DatabaseName in the selected config'
 }
 Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource
 Sync-Repository ([string]$config.FrontendRepo) ([string]$config.FrontendBranch) $frontendSource
@@ -542,6 +521,15 @@ Assert-Exit 'Validate Caddy executable'
 Copy-Source $backendSource $backendStage
 Copy-Source $frontendSource $frontendStage
 
+# Keep production signing keys unchanged; derive a distinct development key from the shared value.
+function Get-EnvironmentKey([string]$value, [string]$purpose) {
+    if ($Environment -eq 'production') { return $value }
+    $hmac = New-Object System.Security.Cryptography.HMACSHA256
+    try {
+        $hmac.Key = [Text.Encoding]::UTF8.GetBytes($value)
+        return [Convert]::ToBase64String($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes("ess-ta-development:$purpose")))
+    } finally { $hmac.Dispose() }
+}
 $envLines = @(
     "APP_ENV=$environmentName",
     'APP_HOST=127.0.0.1',
@@ -550,19 +538,19 @@ $envLines = @(
     'DB_ENGINE=mysql',
     (Dotenv-Line 'DB_HOST' ([string]$secrets.db.host)),
     "DB_PORT=$([int]$secrets.db.port)",
-    (Dotenv-Line 'DB_NAME' ([string]$secrets.db.name)),
+    (Dotenv-Line 'DB_NAME' ([string]$config.DatabaseName)),
     (Dotenv-Line 'DB_USER' ([string]$secrets.db.user)),
     (Dotenv-Line 'DB_PASSWORD' ([string]$secrets.db.password)),
     (Dotenv-Line 'FRONTEND_ORIGIN' ([string]$config.FrontendPublicUrl)),
     (Dotenv-Line 'FRONTEND_URL' ([string]$config.FrontendPublicUrl)),
-    (Dotenv-Line 'JWT_SECRET_KEY' ([string]$secrets.JwtSecretKey)),
+    (Dotenv-Line 'JWT_SECRET_KEY' (Get-EnvironmentKey ([string]$secrets.JwtSecretKey) 'jwt')),
     (Dotenv-Line 'SMTP_HOST' ([string]$secrets.SmtpHost)),
     "SMTP_PORT=$([int]$secrets.SmtpPort)",
     (Dotenv-Line 'SMTP_USER' ([string]$secrets.SmtpUser)),
     (Dotenv-Line 'SMTP_PASS' ([string]$secrets.SmtpPassword)),
     (Dotenv-Line 'EMAIL_FROM' ([string]$secrets.EmailFrom)),
     (Dotenv-Line 'REPORT_EXPORT_ROOT' (Join-Path $installRoot 'exports')),
-    (Dotenv-Line 'REPORT_EXPORT_QUEUE_KEY' ([string]$secrets.ReportExportQueueKey))
+    (Dotenv-Line 'REPORT_EXPORT_QUEUE_KEY' (Get-EnvironmentKey ([string]$secrets.ReportExportQueueKey) 'queue'))
 )
 Write-Utf8 (Join-Path $backendStage '.env') ($envLines -join "`n")
 Write-Utf8 (Join-Path $frontendStage '.env.production') "VITE_API_BASE_URL=same-origin`n"
