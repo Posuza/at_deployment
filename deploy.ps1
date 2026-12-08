@@ -5,19 +5,118 @@ param([switch]$DryRun, [switch]$Status, [switch]$Configure, [switch]$ConfigureSe
     [ValidateSet('Deploy','Frontend','Backend','Caddy')][string]$Mode = 'Deploy')
 
 $ErrorActionPreference = 'Stop'
+# Logging defaults are deliberately script-owned: 20 MiB per segment, no deletion.
+# Use .NET callbacks (not PowerShell scriptblocks) for asynchronous service pipes.
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Diagnostics;
+using System.Threading;
+using System.Security.Cryptography;
+using System.Globalization;
+
+public static class EssDailyLog {
+    private const long MaxBytes = 20L * 1024 * 1024;
+    private static readonly Encoding Utf8 = new UTF8Encoding(false);
+    public static string Write(string directory, string prefix, string message) {
+        Directory.CreateDirectory(directory);
+        string day = DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+        string stem = Path.Combine(directory, prefix + "_" + day);
+        byte[] bytes = Utf8.GetBytes(message + Environment.NewLine);
+        string key;
+        using (SHA256 sha = SHA256.Create()) {
+            key = BitConverter.ToString(sha.ComputeHash(Utf8.GetBytes(Path.GetFullPath(stem).ToUpperInvariant()))).Replace("-", "");
+        }
+        // File sharing also protects against writers in another Windows session.
+        using (Mutex mutex = new Mutex(false, "EssAttendanceLog_" + key)) {
+            bool acquired = false;
+            try {
+                try { acquired = mutex.WaitOne(TimeSpan.FromSeconds(30)); }
+                catch (AbandonedMutexException) { acquired = true; }
+                if (!acquired) throw new IOException("Timed out acquiring daily log lock.");
+                for (int segment = 0; ; segment++) {
+                    string path = stem + (segment == 0 ? "" : "_" + segment.ToString("D3", CultureInfo.InvariantCulture)) + ".log";
+                    for (int retry = 0; ; retry++) {
+                        try {
+                            using (FileStream fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read)) {
+                                if (fs.Length > 0 && fs.Length + bytes.Length > MaxBytes) break;
+                                fs.Seek(0, SeekOrigin.End);
+                                fs.Write(bytes, 0, bytes.Length);
+                                return path;
+                            }
+                        } catch (IOException) {
+                            if (retry >= 40) throw;
+                            Thread.Sleep(50);
+                        }
+                    }
+                }
+            } finally { if (acquired) mutex.ReleaseMutex(); }
+        }
+    }
+    private static string Quote(string value) {
+        // Windows command-line escaping: preserve embedded quotes and trailing slashes.
+        StringBuilder b = new StringBuilder("\"");
+        int slashes = 0;
+        foreach (char ch in value) {
+            if (ch == '\\') { slashes++; continue; }
+            if (ch == '"') { b.Append('\\', slashes * 2 + 1); b.Append('"'); }
+            else { b.Append('\\', slashes); b.Append(ch); }
+            slashes = 0;
+        }
+        b.Append('\\', slashes * 2); b.Append('"');
+        return b.ToString();
+    }
+    public static int Run(string file, string[] arguments, string working, string directory, string component) {
+        ProcessStartInfo info = new ProcessStartInfo();
+        info.FileName = file;
+        info.Arguments = String.Join(" ", Array.ConvertAll(arguments, Quote));
+        info.WorkingDirectory = working;
+        info.UseShellExecute = false;
+        info.CreateNoWindow = true;
+        info.RedirectStandardOutput = true;
+        info.RedirectStandardError = true;
+        info.StandardOutputEncoding = Utf8;
+        info.StandardErrorEncoding = Utf8;
+        using (Process p = new Process()) {
+            p.StartInfo = info;
+            Exception failure = null;
+            object gate = new object();
+            Action<string,string> capture = delegate(string stream, string line) {
+                if (line == null) return; // EOF, not an empty log.
+                try { Write(directory, component + "_" + stream, line); }
+                catch (Exception ex) {
+                    lock (gate) { if (failure == null) failure = ex; }
+                    try { if (!p.HasExited) p.Kill(); } catch { }
+                }
+            };
+            p.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e) { capture("stdout", e.Data); };
+            p.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) { capture("stderr", e.Data); };
+            try {
+                if (!p.Start()) throw new IOException("Service child did not start.");
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                p.WaitForExit(); // Also drains asynchronous stdout/stderr handlers.
+                lock (gate) {
+                    if (failure != null) throw new IOException("Service log write failed.", failure);
+                }
+                return p.ExitCode;
+            } finally {
+                try { if (!p.HasExited) { p.Kill(); p.WaitForExit(); } } catch { }
+            }
+        }
+    }
+}
+'@ -Language CSharp
 # Service modes never execute deployment or read deployment credentials.
 if ($Mode -ne 'Deploy') {
     $InstallRoot = $PSScriptRoot
     $component = $Mode.ToLowerInvariant()
     $logs = Join-Path $InstallRoot ("logs\" + $component)
     New-Item -ItemType Directory -Path $logs -Force | Out-Null
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
-    $out = Join-Path $logs ($component + "_stdout_" + $stamp + ".log")
-    $err = Join-Path $logs ($component + "_stderr_" + $stamp + ".log")
-    $serviceLog = Join-Path $logs ($component + "_service_" + $stamp + ".log")
     $exitCode = 1
     try {
-        Add-Content -LiteralPath $serviceLog -Encoding UTF8 -Value "$(Get-Date -Format o) START $component"
+        [void][EssDailyLog]::Write($logs,($component + "_service"),"$(Get-Date -Format o) START $component")
         $runtime = Get-Content -LiteralPath (Join-Path $InstallRoot 'runtime.config.json') -Raw | ConvertFrom-Json
         switch ($Mode) {
             Frontend {
@@ -37,15 +136,14 @@ if ($Mode -ne 'Deploy') {
             Caddy {
                 $working = $InstallRoot
                 $file = Join-Path $InstallRoot 'caddy\caddy.exe'
-                $arguments = @('run','--config',('"' + (Join-Path $InstallRoot 'Caddyfile') + '"'),'--adapter','caddyfile')
+                $arguments = @('run','--config',(Join-Path $InstallRoot 'Caddyfile'),'--adapter','caddyfile')
             }
         }
-        $process = Start-Process -FilePath $file -ArgumentList $arguments -WorkingDirectory $working -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow -PassThru -Wait
-        $exitCode = $process.ExitCode
+        $exitCode = [EssDailyLog]::Run($file,[string[]]$arguments,$working,$logs,$component)
     } catch {
-        Add-Content -LiteralPath $serviceLog -Encoding UTF8 -Value "$(Get-Date -Format o) ERROR $($_.Exception.Message)"
+        try { [void][EssDailyLog]::Write($logs,($component + "_service"),"$(Get-Date -Format o) ERROR $($_.Exception.Message)") } catch { [Console]::Error.WriteLine($_.Exception.Message) }
     } finally {
-        Add-Content -LiteralPath $serviceLog -Encoding UTF8 -Value "$(Get-Date -Format o) EXIT $exitCode"
+        try { [void][EssDailyLog]::Write($logs,($component + "_service"),"$(Get-Date -Format o) EXIT $exitCode") } catch { [Console]::Error.WriteLine($_.Exception.Message); $exitCode = 1 }
     }
     exit $exitCode
 }
@@ -74,13 +172,14 @@ function Get-HealthEndpointName([string]$url, $cfg) {
 function Initialize-DeployLog($cfg) {
     $dir = Join-Path $cfg.InstallRoot 'logs\deployment'
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    $script:deployLog = Join-Path $dir ("deployment-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + ".log")
+    $script:deployLogDir = $dir
+    $script:deployRunId = [guid]::NewGuid().ToString('N')
     Write-DeployLog 'START' "Environment: $($cfg.Environment)"
     Write-Host "Deployment log: $script:deployLog" -ForegroundColor Gray
 }
 function Write-DeployLog([string]$level,[string]$message) {
-    if ($script:deployLog) {
-        Add-Content -LiteralPath $script:deployLog -Encoding UTF8 -Value ("[{0}] [{1}] {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),$level,$message)
+    if ($script:deployLogDir) {
+        $script:deployLog = [EssDailyLog]::Write($script:deployLogDir,'deployment',("[{0}] [{1}] [{2}] {3}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),$level,$script:deployRunId,$message))
     }
 }
 function Start-Spinner([string]$message) {
@@ -120,11 +219,11 @@ function Write-Step([string]$message) { Write-Host ""; Write-Host "[*] $message"
 function Write-Success([string]$message) { Write-Host "    [OK] $message" -ForegroundColor Green; Write-DeployLog 'OK' $message }
 function Invoke-LoggedCommand {
     param([string]$File,[string[]]$Arguments,[string]$Label,[string]$Component='deployment',[int]$MaxExit=0,[switch]$Sensitive)
-    $dir = Join-Path (Split-Path (Split-Path $script:deployLog -Parent) -Parent) $Component
-    New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    $log = Join-Path $dir ("install-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + "-" + [guid]::NewGuid().ToString('N').Substring(0,6) + ".log")
-    Write-DeployLog 'STEP' "$Label | $log"
-    Add-Content -LiteralPath $log -Encoding UTF8 -Value ("[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),$Label)
+    $dir = Join-Path (Split-Path $script:deployLogDir -Parent) $Component
+    $commandId = [guid]::NewGuid().ToString('N').Substring(0,8)
+    $log = [EssDailyLog]::Write($dir,'install',("[{0}] [{1}/{2}] START {3}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),$script:deployRunId,$commandId,$Label))
+    Write-DeployLog 'STEP' "$Label | $log | command $commandId"
+    $tail = New-Object 'System.Collections.Generic.Queue[string]'
     $previousPreference = $ErrorActionPreference
     $code = $null
     Start-Spinner "$Label ..."
@@ -133,18 +232,23 @@ function Invoke-LoggedCommand {
         # Capture both streams without treating ordinary npm/git stderr as a failure.
         $ErrorActionPreference = 'Continue'
         & $File @Arguments 2>&1 | ForEach-Object {
-            if (-not $Sensitive) { Add-Content -LiteralPath $log -Encoding UTF8 -Value ([string]$_) -ErrorAction Stop }
+            if (-not $Sensitive) {
+                $line = [string]$_
+                $log = [EssDailyLog]::Write($dir,'install',("[$commandId] $line"))
+                $tail.Enqueue($line)
+                if ($tail.Count -gt 12) { [void]$tail.Dequeue() }
+            }
         }
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $previousPreference
         Stop-Spinner
     }
-    Add-Content -LiteralPath $log -Encoding UTF8 -Value ("Exit code: " + $code)
+    $log = [EssDailyLog]::Write($dir,'install',("[$commandId] Exit code: $code"))
     if ($null -eq $code -or $code -lt 0 -or $code -gt $MaxExit) {
         Write-DeployLog 'ERROR' "$Label failed (exit $code). Log: $log"
         if (-not $Sensitive) {
-            Get-Content -LiteralPath $log -Tail 12 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkYellow }
+            $tail | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkYellow }
         }
         throw "$Label failed (exit $code). Log: $log"
     }
