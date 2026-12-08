@@ -396,7 +396,18 @@ function Show-DeploymentMenu([string]$initialEnvironment) {
         try {
             switch ($choice) {
                 '1' { Test-SystemPrerequisites; Show-Preflight $summary $chosen }
-                '2' { Invoke-MenuChild $chosen @('-DriveConfirmed') }
+                '2' {
+                    $path = Join-Path $PSScriptRoot 'deploy.secrets.json'
+                    $currentHash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+                    if ($currentHash -ne $script:confirmedSecretsHash) {
+                        Initialize-DeploymentSecrets $path $chosen
+                        if (-not (Confirm-DeploymentCredentials $path)) { break }
+                        $script:confirmedSecretsHash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+                    }
+                    if ((Read-Host 'Install / update complete deployment? (y/N)') -eq 'y') {
+                        Invoke-MenuChild $chosen @('-DriveConfirmed')
+                    }
+                }
                 '3' { Invoke-MenuChild $chosen @('-Status') }
                 '7' { $dir = Join-Path $summary.InstallRoot 'logs'; if (Test-Path -LiteralPath $dir) { Invoke-Item -LiteralPath $dir } else { Write-Warning 'No logs folder yet.' } }
                 '8' { Invoke-MenuChild $chosen @('-Rollback') }
@@ -422,8 +433,16 @@ $explicitEnvironment = $PSBoundParameters.ContainsKey('Environment')
 if ($explicitEnvironment -and $Environment -ne $config.Environment) { throw 'Environment argument does not match deploy.config.json; edit the configuration first' }
 $Environment = [string]$config.Environment
 if (-not $explicitEnvironment -and -not ($DryRun -or $Status -or $Configure -or $ConfigureSecrets -or $NonInteractive -or $Rollback)) {
+    Write-Step 'STEP 1: Confirm installation root'
     if (-not (Select-InstallDrive $config $Environment)) { Write-Host 'Cancelled.'; return }
     Assert-ConfigIsolation $config
+    foreach ($path in @($config.InstallRoot,$config.MediaStoragePath)) {
+        if (-not (Test-Path -LiteralPath ([IO.Path]::GetPathRoot([string]$path)))) { throw "Configured drive unavailable: $path" }
+    }
+    Write-Step 'STEP 2: Confirm deployment credentials'
+    Initialize-DeploymentSecrets $secretsPath $Environment
+    if (-not (Confirm-DeploymentCredentials $secretsPath)) { Write-Host 'Cancelled.'; return }
+    $script:confirmedSecretsHash = (Get-FileHash -LiteralPath $secretsPath -Algorithm SHA256).Hash
     Save-DeploymentConfig $config
     Show-DeploymentMenu $Environment
     return
@@ -435,7 +454,6 @@ if ($Configure) { Edit-DeploymentConfig $config $configPath $Environment; return
 if ($ConfigureSecrets) { Initialize-DeploymentSecrets $secretsPath $Environment -Edit -NoPrompt:$NonInteractive; return }
 if ($Rollback) { Invoke-ManualRollback $config; return }
 if (-not ($DryRun -or $Status)) {
-    Initialize-DeployLog $config
     Write-Step 'Checking network access'
     $oldProgress = $ProgressPreference
     try {
@@ -449,18 +467,19 @@ if (-not ($DryRun -or $Status)) {
     Test-SystemPrerequisites
     Write-Step "Environment: $Environment"
     if (-not ($NonInteractive -or $DriveConfirmed)) { if (-not (Select-InstallDrive $config $Environment)) { Write-Host 'Cancelled.'; return } }
+    Initialize-DeployLog $config
     Write-Host "Install path from configuration: $($config.InstallRoot)"
     Assert-ConfigIsolation $config
     foreach ($path in @($config.InstallRoot,$config.MediaStoragePath)) {
         if (-not (Test-Path -LiteralPath ([IO.Path]::GetPathRoot([string]$path)))) { throw "Configured drive unavailable: $path" }
     }
     $frontendOrigin = Resolve-FrontendOrigin $config -Prompt:(-not $NonInteractive)
-    Initialize-DeploymentSecrets $secretsPath $Environment -NoPrompt:$NonInteractive
+    Initialize-DeploymentSecrets $secretsPath $Environment -NoPrompt:($NonInteractive -or $DriveConfirmed)
     Write-Host "Environment: $Environment"
     Write-Host "Install root: $($config.InstallRoot)"
     Write-Host "Image storage: $($config.MediaStoragePath)"
     Write-Host "Public URL: $frontendOrigin"
-    if (-not $NonInteractive) {
+    if (-not ($NonInteractive -or $DriveConfirmed)) {
         if (-not (Confirm-DeploymentCredentials $secretsPath)) { Write-Host 'Cancelled. No application or service changes made.'; return }
     }
     if (-not $NonInteractive) { Save-DeploymentConfig $config }
