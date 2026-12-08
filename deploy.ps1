@@ -507,11 +507,20 @@ function Invoke-ManualRollback($cfg) {
     Assert-ConfigIsolation $cfg
     $root = [IO.Path]::GetFullPath([string]$cfg.InstallRoot).TrimEnd('\')
     $statePath = Join-Path $root 'deployment-state.json'
-    if (-not (Test-Path -LiteralPath $statePath)) { throw 'No deployment history available.' }
+    Write-Host '============================================' -ForegroundColor Cyan
+    Write-Host ' Rollback Complete Deployment' -ForegroundColor Cyan
+    Write-Host '============================================' -ForegroundColor Cyan
+    if (-not (Test-Path -LiteralPath $statePath)) { Write-Warning 'No successful deployment saved yet.'; return }
     $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
     $versions = @($state.versions)
-    if ($versions.Count -lt 2 -or $state.current.versionName -ne $versions[-1].versionName) { throw 'Rollback requires two recorded successful deployments and consistent history.' }
+    if ($versions.Count -lt 2) { Write-Host " Saved deployment: $($state.current.versionName)"; Write-Warning 'A previous successful deployment has not been saved yet. Complete an update first.'; return }
+    if ($state.current.versionName -ne $versions[-1].versionName) { throw 'Deployment history is inconsistent.' }
     $previous = $versions[-2]
+    Write-Host " Current deployment : $($state.current.versionName)" -ForegroundColor Green
+    Write-Host " Rollback target    : $($previous.versionName)" -ForegroundColor Yellow
+    Write-Host " Backend  : $($state.current.backendCommit) -> $($previous.backendCommit)"
+    Write-Host " Frontend : $($state.current.frontendCommit) -> $($previous.frontendCommit)"
+    Write-Host " State file: $statePath"
     $snapshot = [IO.Path]::GetFullPath([string]$state.current.backupPath)
     if ((Split-Path $snapshot -Parent) -ne $root -or (Split-Path $snapshot -Leaf) -notmatch '^backup-[0-9-]+$') { throw 'Invalid backup path in deployment history.' }
     $items = @('backend','frontend','Caddyfile','deploy.ps1','runtime.config.json')
@@ -530,7 +539,7 @@ function Invoke-ManualRollback($cfg) {
     }
     $oldRuntime = Get-Content -LiteralPath (Join-Path $snapshot 'runtime.config.json') -Raw | ConvertFrom-Json
     $liveRuntime = Get-Content -LiteralPath (Join-Path $root 'runtime.config.json') -Raw | ConvertFrom-Json
-    foreach ($key in @('FrontendPort','BackendPort','FrontendOrigin','NodeExe')) {
+    foreach ($key in @('FrontendPort','BackendPort','FrontendOrigin','NodeExe','MediaStoragePath')) {
         if ([string]$oldRuntime.$key -ne [string]$liveRuntime.$key) { throw "Rollback across runtime configuration changes is not supported: $key" }
     }
     $oldCaddy = Get-Content -LiteralPath (Join-Path $snapshot 'Caddyfile') -Raw
@@ -554,7 +563,7 @@ function Invoke-ManualRollback($cfg) {
     $restored = @()
     try {
         Write-Step 'Stopping services for rollback'
-        for ($i=$names.Count-1; $i -ge 0; $i--) { Stop-Service -Name $names[$i] -ErrorAction Stop }
+        for ($i=$names.Count-1; $i -ge 0; $i--) { Set-AttendanceServiceState $names[$i] 'stop' }
         foreach ($item in $items) {
             Move-Item -LiteralPath (Join-Path $root $item) -Destination (Join-Path $rescue $item) -ErrorAction Stop
             $moved += $item
@@ -562,7 +571,7 @@ function Invoke-ManualRollback($cfg) {
             $restored += $item
         }
         Write-Step 'Starting restored services and checking health'
-        foreach ($name in $names) { Start-Service -Name $name -ErrorAction Stop }
+        foreach ($name in $names) { Set-AttendanceServiceState $name 'start' }
         foreach ($url in @("http://127.0.0.1:$($cfg.BackendPort)/health","http://127.0.0.1:$($cfg.FrontendPort)/","http://127.0.0.1:$($cfg.CaddyPort)/api/health","http://127.0.0.1:$($cfg.CaddyPort)/","http://127.0.0.1:$($cfg.CaddyAdminPort)/config/")) {
             $healthy = $false
             Start-Spinner 'Waiting for restored service...'
@@ -580,11 +589,80 @@ function Invoke-ManualRollback($cfg) {
         Write-Success "Rollback completed: $($record.versionName) restored $($previous.versionName)"
     } catch {
         Write-DeployLog 'ERROR' 'Rollback failed; attempting to restore the pre-rollback deployment.'
-        foreach ($name in $names) { Stop-Service -Name $name -Force -ErrorAction Stop }
+        foreach ($name in $names) { Set-AttendanceServiceState $name 'stop' }
         foreach ($item in $restored) { Move-Item -LiteralPath (Join-Path $root $item) -Destination (Join-Path $snapshot $item) -ErrorAction Stop }
         foreach ($item in $moved) { Move-Item -LiteralPath (Join-Path $rescue $item) -Destination (Join-Path $root $item) -ErrorAction Stop }
-        foreach ($name in $running) { Start-Service -Name $name -ErrorAction Stop }
+        foreach ($name in $running) { Set-AttendanceServiceState $name 'start' }
         throw
+    }
+}
+function Get-AttendanceServices($cfg) {
+    $prefix = if ($cfg.Environment -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
+    @(
+        [pscustomobject]@{Num=1; Component='Frontend'; Name="$prefix-frontend"}
+        [pscustomobject]@{Num=2; Component='Backend'; Name="$prefix-backend"}
+        [pscustomobject]@{Num=3; Component='Caddy'; Name="$prefix-caddy"}
+    )
+}
+function Set-AttendanceServiceState([string]$name,[string]$action) {
+    $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+    if (-not $svc) { Write-Host "    Skipping $name (not installed)" -ForegroundColor Gray; Write-DeployLog 'WARN' "$name not installed"; return }
+    $target = if ($action -eq 'start') { 'Running' } else { 'Stopped' }
+    if ([string]$svc.Status -eq $target) { Write-Success "$name already $target"; return }
+    if ($action -eq 'start') { Start-Service -Name $name -ErrorAction Stop }
+    else { Stop-Service -Name $name -ErrorAction Stop }
+    $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]$target,[TimeSpan]::FromSeconds(45))
+    $svc.Refresh()
+    Write-Success "$name : $($svc.Status)"
+}
+function Show-ServiceActionMenu($cfg,[string]$action) {
+    $components = @(Get-AttendanceServices $cfg)
+    Write-Host ''
+    Write-Host " A) $action all services"
+    foreach ($c in $components) {
+        $svc = Get-Service -Name $c.Name -ErrorAction SilentlyContinue
+        $label = if ($svc) { [string]$svc.Status } else { 'NOT INSTALLED' }
+        $color = if (-not $svc) { 'DarkGray' } elseif ($svc.Status -eq 'Running') { 'Green' } else { 'DarkYellow' }
+        Write-Host " $($c.Num)) $($c.Component) [$label]" -ForegroundColor $color
+    }
+    Write-Host ' B) Back'
+    $sub = Read-Host "Select to $action"
+    if ($sub -eq 'B') { return }
+    if ($sub -eq 'A') {
+        $order = if ($action -eq 'start') { @(2,1,3) } else { @(3,1,2) }
+        $selected = @(foreach ($n in $order) { $components | Where-Object {$_.Num -eq $n} })
+    } else {
+        $selected = @($components | Where-Object { [string]$_.Num -eq $sub })
+        if (-not $selected.Count) { Write-Warning 'Invalid selection'; return }
+    }
+    Initialize-DeployLog $cfg
+    Write-Step "$action selected services"
+    $failed = $false
+    foreach ($c in $selected) {
+        try { Set-AttendanceServiceState $c.Name $action }
+        catch { $failed=$true; Write-Warning $_.Exception.Message; Write-DeployLog 'ERROR' "$($c.Name): $($_.Exception.Message)" }
+    }
+    if ($failed) { throw 'One or more service operations failed. See deployment log.' }
+    Write-DeployLog 'END' "$action operation completed"
+}
+function Assert-ServiceOwnership($cfg,$registered) {
+    if (-not @($registered).Count) { return }
+    $root = [IO.Path]::GetFullPath([string]$cfg.InstallRoot).TrimEnd('\')
+    $runner = Join-Path $root 'deploy.ps1'
+    # MO manages exact environment-scoped service names through Servy.
+    # A Servy ImagePath names its wrapper, not the runner. Confirm the
+    # wrapper registration against the unique installed deployment record.
+    $expected = @(Get-AttendanceServices $cfg | ForEach-Object {$_.Name})
+    $prefix = if ($cfg.Environment -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
+    $expected += "$prefix-report-worker"
+    foreach ($svc in $registered) {
+        if ($svc.Name -notin $expected) { throw "Unexpected service name: $($svc.Name)" }
+        if ($svc.PathName -match [regex]::Escape($runner)) { continue }
+        if ($svc.PathName -notmatch '(?i)servy') { throw "Unrecognized service wrapper: $($svc.Name)" }
+        $resolved = Resolve-InstallRoot $cfg
+        if ($resolved -ne $root) { throw "Service root mismatch: $($svc.Name)" }
+        $state = Get-Content -LiteralPath (Join-Path $root 'deployment-state.json') -Raw | ConvertFrom-Json
+        if ($state.current.environment -ne $cfg.Environment -or -not (Test-Path -LiteralPath $runner -PathType Leaf)) { throw "Missing deployment ownership evidence: $($svc.Name)" }
     }
 }
 function Uninstall-Deployment($cfg) {
@@ -602,9 +680,8 @@ function Uninstall-Deployment($cfg) {
         if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link at uninstall target: $path" }
     }
     $registered = @(Get-CimInstance Win32_Service -ErrorAction Stop | Where-Object { $_.Name -in $names })
-    foreach ($svc in $registered) {
-        if ($svc.PathName -notmatch [regex]::Escape((Join-Path $root 'deploy.ps1'))) { throw "Unexpected service registration: $($svc.Name)" }
-    }
+    Assert-ServiceOwnership $cfg $registered
+    if ($registered.Count -and -not (Get-Command servy-cli -ErrorAction SilentlyContinue)) { throw 'Servy CLI is required to uninstall services.' }
     if (-not $existing.Count -and -not $registered.Count) { Write-Host 'No deployment installed.'; return }
     Write-Host '============================================' -ForegroundColor Cyan
     Write-Host ' Uninstall Complete Deployment' -ForegroundColor Cyan
@@ -616,13 +693,16 @@ function Uninstall-Deployment($cfg) {
     if ((Read-Host 'Type YES to uninstall the complete deployment') -cne 'YES') { Write-Host 'Uninstall cancelled.'; return }
     Initialize-DeployLog $cfg
     foreach ($name in $names) {
-        $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
-        if ($svc -and $svc.Status -ne 'Stopped') { Stop-Service -Name $name -ErrorAction Stop; $svc.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30)) }
+        Set-AttendanceServiceState $name 'stop'
     }
     foreach ($name in $names) {
         if (Get-Service -Name $name -ErrorAction SilentlyContinue) {
-            & sc.exe delete $name | Out-Host
-            if ($LASTEXITCODE -ne 0) { throw "Could not unregister $name; files retained. Retry uninstall after resolving service error." }
+            Invoke-LoggedCommand -File 'servy-cli' -Arguments @('uninstall',"--name=$name",'--quiet') -Label "Unregister $name"
+            for ($attempt=0; $attempt -lt 20; $attempt++) {
+                if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { break }
+                Start-Sleep -Milliseconds 500
+            }
+            if (Get-Service -Name $name -ErrorAction SilentlyContinue) { throw "Service $name still registered; application files retained." }
             Write-Success "Unregistered $name"
         }
     }
@@ -685,7 +765,7 @@ function Show-DeploymentMenu([string]$initialEnvironment) {
         $choice = Read-Host 'Select option'
         try {
             switch ($choice) {
-                '1' { Test-SystemPrerequisites; Show-Preflight $summary $chosen }
+                '1' { Initialize-DeployLog $summary; Test-SystemPrerequisites; Show-Preflight $summary $chosen; Write-DeployLog 'END' 'Prerequisite check completed' }
                 '2' {
                     $path = Join-Path $PSScriptRoot 'deploy.secrets.json'
                     $currentHash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
@@ -700,16 +780,11 @@ function Show-DeploymentMenu([string]$initialEnvironment) {
                 }
                 '3' { Uninstall-Deployment $summary }
                 '4' { Invoke-MenuChild $chosen @('-Status') }
-                '7' { Show-CaddyNetworkConfig $summary }
+                '7' { Initialize-DeployLog $summary; Show-CaddyNetworkConfig $summary; Write-DeployLog 'END' 'Caddy configuration viewed' }
                 '8' { $dir = Join-Path $summary.InstallRoot 'logs'; if (Test-Path -LiteralPath $dir) { Invoke-Item -LiteralPath $dir } else { Write-Warning 'No logs folder yet.' } }
                 '9' { Invoke-MenuChild $chosen @('-Rollback') }
-                { $_ -in @('5','6') } {
-                    $prefix = if ($chosen -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
-                    $names = @("$prefix-backend","$prefix-frontend","$prefix-caddy")
-                    foreach ($name in $names) { if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { throw "Service not installed: $name" } }
-                    if ($choice -eq '6') { for ($i=$names.Count-1; $i -ge 0; $i--) { Stop-Service -Name $names[$i] -ErrorAction Stop } }
-                    if ($choice -eq '5') { foreach ($name in $names) { Start-Service -Name $name -ErrorAction Stop } }
-                }
+                '5' { Show-ServiceActionMenu $summary 'start' }
+                '6' { Show-ServiceActionMenu $summary 'stop' }
                 'q' { return }
                 default { Write-Warning 'Invalid option' }
             }
@@ -894,12 +969,29 @@ function Wait-Health([string]$url) {
 $ports = @([int]$config.FrontendPort, [int]$config.BackendPort, [int]$config.CaddyPort, [int]$config.CaddyAdminPort)
 if (@($ports | Where-Object { $_ -lt 1 -or $_ -gt 65535 }).Count -gt 0 -or @($ports | Select-Object -Unique).Count -ne 4) { throw 'FrontendPort, BackendPort, CaddyPort and CaddyAdminPort must be valid and distinct' }
 if ($Status) {
-    Get-Service -Name @($frontendService,$backendService,$caddyService) -ErrorAction SilentlyContinue
+    Initialize-DeployLog $config
+    Write-Host '============================================' -ForegroundColor Cyan
+    Write-Host ' ESS Attendance Service Status' -ForegroundColor Cyan
+    Write-Host '============================================' -ForegroundColor Cyan
+    $rows = @(foreach ($c in Get-AttendanceServices $config) {
+        $svc = Get-Service -Name $c.Name -ErrorAction SilentlyContinue
+        $label = if ($svc) { [string]$svc.Status } else { 'Not installed' }
+        Write-DeployLog 'INFO' "$($c.Component) $($c.Name): $label"
+        [pscustomobject]@{Component=$c.Component; Service=$c.Name; State=$label}
+    })
+    $rows | Format-Table -AutoSize | Out-Host
+    $statePath = Join-Path $config.InstallRoot 'deployment-state.json'
+    if (Test-Path -LiteralPath $statePath) {
+        $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+        Write-Host " Deployment: $($state.current.versionName)" -ForegroundColor Green
+    }
     if (Get-Service -Name $workerService -ErrorAction SilentlyContinue) { Write-Warning "Legacy worker remains registered: $workerService (retired on successful deployment)" }
     foreach ($url in @("http://127.0.0.1:$($config.FrontendPort)/", "http://127.0.0.1:$($config.BackendPort)/health", "http://127.0.0.1:$($config.CaddyPort)/api/health", "http://127.0.0.1:$($config.CaddyPort)/", "http://127.0.0.1:$($config.CaddyAdminPort)/config/")) {
         $label = Get-HealthEndpointName $url $config
-        try { Write-Host ("    {0,-30} {1} : HTTP {2}" -f $label,$url,(Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 5).StatusCode) -ForegroundColor Green }
-        catch { Write-Warning "$label ($url) : unavailable" }
+        try {
+            $code = (Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 5).StatusCode
+            Write-Success "$label ($url) : HTTP $code"
+        } catch { Write-Warning "$label ($url) : unavailable"; Write-DeployLog 'WARN' "$label ($url) unavailable" }
     }
     return
 }
