@@ -3,3 +3,6 @@ deploy.secrets.json
 .DS_Store
 .DS_Store
 .DS_Store
+
+production.secrets.json
+development.secrets.json
