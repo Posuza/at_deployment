@@ -40,6 +40,14 @@ if ($Mode -ne 'Deploy') {
     exit 1
 }
 
+trap {
+    Stop-Spinner
+    if ($script:deployLog) {
+        Write-DeployLog 'ERROR' 'Deployment terminated. See the console error and component logs.'
+        Write-Host "Deployment log: $script:deployLog" -ForegroundColor Yellow
+    }
+    throw
+}
 function Initialize-DeployLog($cfg) {
     $dir = Join-Path $cfg.InstallRoot 'logs\deployment'
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -78,6 +86,38 @@ function Stop-Spinner {
 }
 function Write-Step([string]$message) { Write-Host ""; Write-Host "[*] $message" -ForegroundColor Yellow; Write-DeployLog 'STEP' $message }
 function Write-Success([string]$message) { Write-Host "    [OK] $message" -ForegroundColor Green; Write-DeployLog 'OK' $message }
+function Invoke-LoggedCommand {
+    param([string]$File,[string[]]$Arguments,[string]$Label,[string]$Component='deployment',[int]$MaxExit=0,[switch]$Sensitive)
+    $dir = Join-Path (Split-Path (Split-Path $script:deployLog -Parent) -Parent) $Component
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $log = Join-Path $dir ("install-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + "-" + [guid]::NewGuid().ToString('N').Substring(0,6) + ".log")
+    Write-DeployLog 'STEP' "$Label | $log"
+    Add-Content -LiteralPath $log -Encoding UTF8 -Value ("[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),$Label)
+    $previousPreference = $ErrorActionPreference
+    $code = $null
+    Start-Spinner "$Label ..."
+    try {
+        # Windows PowerShell 5.1 represents native stderr as error records.
+        # Capture both streams without treating ordinary npm/git stderr as a failure.
+        $ErrorActionPreference = 'Continue'
+        & $File @Arguments 2>&1 | ForEach-Object {
+            if (-not $Sensitive) { Add-Content -LiteralPath $log -Encoding UTF8 -Value ([string]$_) -ErrorAction Stop }
+        }
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousPreference
+        Stop-Spinner
+    }
+    Add-Content -LiteralPath $log -Encoding UTF8 -Value ("Exit code: " + $code)
+    if ($null -eq $code -or $code -lt 0 -or $code -gt $MaxExit) {
+        Write-DeployLog 'ERROR' "$Label failed (exit $code). Log: $log"
+        if (-not $Sensitive) {
+            Get-Content -LiteralPath $log -Tail 12 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkYellow }
+        }
+        throw "$Label failed (exit $code). Log: $log"
+    }
+    Write-Success $Label
+}
 function Read-Setting([string]$label, [string]$current, [switch]$Secret, [switch]$Required) {
     do {
         if ($Secret) {
@@ -569,20 +609,14 @@ if (-not ($DryRun -or $Status)) {
         if ($NonInteractive -or (Read-Host 'Continue without network verification? (y/N)') -ne 'y') { return }
     } finally { $ProgressPreference = $oldProgress }
     Test-SystemPrerequisites
-    Write-Step "Environment: $Environment"
     if (-not ($NonInteractive -or $DriveConfirmed)) { if (-not (Select-InstallDrive $config $Environment)) { Write-Host 'Cancelled.'; return } }
     Initialize-DeployLog $config
-    Write-Host "Install path from configuration: $($config.InstallRoot)"
     Assert-ConfigIsolation $config
     foreach ($path in @($config.InstallRoot,$config.MediaStoragePath)) {
         if (-not (Test-Path -LiteralPath ([IO.Path]::GetPathRoot([string]$path)))) { throw "Configured drive unavailable: $path" }
     }
     $frontendOrigin = Resolve-FrontendOrigin $config
     Initialize-DeploymentSecrets $secretsPath $Environment -NoPrompt:($NonInteractive -or $DriveConfirmed)
-    Write-Host "Environment: $Environment"
-    Write-Host "Install root: $($config.InstallRoot)"
-    Write-Host "Image storage: $($config.MediaStoragePath)"
-    Write-Host "Public URL: $frontendOrigin"
     if (-not ($NonInteractive -or $DriveConfirmed)) {
         if (-not (Confirm-DeploymentCredentials $secretsPath)) { Write-Host 'Cancelled. No application or service changes made.'; return }
     }
@@ -624,8 +658,7 @@ function Assert-Exit([string]$label) {
 }
 function Copy-Source([string]$source, [string]$destination) {
     New-Item -ItemType Directory -Path $destination -Force | Out-Null
-    & robocopy.exe $source $destination /E /NFL /NDL /NJH /NJS /NP /XJ /XD .git .venv node_modules dist __pycache__ uploads at_image exports /XF .env .env.* *.pyc *.db *.sqlite *.sqlite3 *.db-wal *.db-shm
-    if ($LASTEXITCODE -gt 7) { throw "Could not copy $source (robocopy exit $LASTEXITCODE)" }
+    Invoke-LoggedCommand -File 'robocopy.exe' -Arguments @($source,$destination,'/E','/NFL','/NDL','/NJH','/NJS','/NP','/XJ','/XD','.git','.venv','node_modules','dist','__pycache__','uploads','at_image','exports','/XF','.env','.env.*','*.pyc','*.db','*.sqlite','*.sqlite3','*.db-wal','*.db-shm') -Label "Stage $(Split-Path $destination -Leaf) files" -MaxExit 7
 }
 function Dotenv-Line([string]$key, [string]$value) {
     if ($value -match "[`r`n]") { throw "$key contains a newline" }
@@ -647,21 +680,19 @@ function Sync-Repository([string]$url, [string]$branch, [string]$destination) {
         $currentBranch = (& git -C $destination branch --show-current).Trim()
         Assert-Exit "Read Git branch at $destination"
         if ($currentBranch -ne $branch) { throw "Expected branch $branch at $destination, found $currentBranch" }
-        & git -C $destination fetch origin $branch; Assert-Exit "Fetch $url"
-        & git -C $destination merge --ff-only "origin/$branch"; Assert-Exit "Fast-forward $destination"
+        Invoke-LoggedCommand -File 'git' -Arguments @('-C',$destination,'fetch','origin',$branch) -Label 'Fetch source repository' -Component 'git'
+        Invoke-LoggedCommand -File 'git' -Arguments @('-C',$destination,'merge','--ff-only',"origin/$branch") -Label 'Fast-forward source repository' -Component 'git'
     } else {
         if ($DryRun) { Write-Host "Would clone $url ($branch) into $destination"; return }
         New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force | Out-Null
-        & git clone --branch $branch --single-branch $url $destination
-        Assert-Exit "Clone $url"
+        Invoke-LoggedCommand -File 'git' -Arguments @('clone','--branch',$branch,'--single-branch',$url,$destination) -Label 'Clone source repository' -Component 'git'
     }
 }
 function Ensure-Service([string]$name, [string]$script, [string]$arguments) {
     if (Get-Service -Name $name -ErrorAction SilentlyContinue) { Write-Success "Service registration retained: $name"; return }
     $powerShell = (Get-Command powershell.exe -ErrorAction Stop).Source
     $parameters = "-NoProfile -ExecutionPolicy Bypass -File `"$script`" $arguments"
-    & servy-cli install --name="$name" --path="$powerShell" --params="$parameters"
-    Assert-Exit "Install service $name"
+    Invoke-LoggedCommand -File 'servy-cli' -Arguments @('install',"--name=$name","--path=$powerShell","--params=$parameters") -Label "Install service $name"
     if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { throw "Service $name was not registered" }
     $script:createdServices += $name
     Write-Success "Service registered: $name"
@@ -849,8 +880,7 @@ if (-not $caddyValid) {
         if (-not $downloaded) { throw 'Unable to install verified Caddy release' }
     } finally { $ProgressPreference = $oldProgress }
 }
-& $caddyExe version
-Assert-Exit 'Validate Caddy executable'
+Invoke-LoggedCommand -File $caddyExe -Arguments @('version') -Label 'Validate Caddy executable' -Component 'caddy'
 Write-Step 'Staging application files'
 Copy-Source $backendSource $backendStage
 Copy-Source $frontendSource $frontendStage
@@ -911,21 +941,19 @@ Write-Utf8 (Join-Path $frontendStage '.env.production') "VITE_API_BASE_URL=same-
 Write-Step 'Backend: creating Python environment and installing dependencies'
 Push-Location $backendStage
 try {
-    & $pythonExe -m venv .venv; Assert-Exit 'Create Python environment'
-    & (Join-Path $backendStage '.venv\Scripts\python.exe') -m pip install -r requirements.txt; Assert-Exit 'Install backend dependencies'
-    & (Join-Path $backendStage '.venv\Scripts\python.exe') -c "from app.core.config import settings; assert settings.DB_DRIVER == 'mysql'; print('MySQL configuration accepted')"
-    Assert-Exit 'Validate backend MySQL configuration'
-    & (Join-Path $backendStage '.venv\Scripts\python.exe') -c "from sqlalchemy import text; from app.core.database import engine; connection=engine.connect(); print(connection.execute(text('SELECT 1')).scalar()); connection.close()"
-    Assert-Exit 'Connect to MySQL service'
+    Invoke-LoggedCommand -File $pythonExe -Arguments @('-m','venv','.venv') -Label 'Create Python environment' -Component 'backend'
+    Invoke-LoggedCommand -File (Join-Path $backendStage '.venv\Scripts\python.exe') -Arguments @('-m','pip','install','--disable-pip-version-check','--progress-bar','off','-r','requirements.txt') -Label 'Install backend dependencies' -Component 'backend'
+    Invoke-LoggedCommand -File (Join-Path $backendStage '.venv\Scripts\python.exe') -Arguments @('-c',"from app.core.config import settings; assert settings.DB_DRIVER == 'mysql'") -Label 'Validate backend MySQL configuration' -Component 'backend' -Sensitive
+    Invoke-LoggedCommand -File (Join-Path $backendStage '.venv\Scripts\python.exe') -Arguments @('-c',"from sqlalchemy import text; from app.core.database import engine; connection=engine.connect(); print(connection.execute(text('SELECT 1')).scalar()); connection.close()") -Label 'Connect to MySQL service' -Component 'backend' -Sensitive
 } finally { Pop-Location }
 Write-Success 'Backend configuration and MySQL connection verified'
 Write-Step 'Frontend: installing npm dependencies and building'
 Push-Location $frontendStage
 try {
-    & $npmExe ci; Assert-Exit 'Install frontend dependencies'
+    Invoke-LoggedCommand -File $npmExe -Arguments @('ci','--no-progress') -Label 'Install frontend dependencies' -Component 'frontend'
     $previousApiBase = [Environment]::GetEnvironmentVariable('VITE_API_BASE_URL', 'Process')
     $env:VITE_API_BASE_URL = 'same-origin'
-    try { & $npmExe run build; Assert-Exit 'Build frontend' }
+    try { Invoke-LoggedCommand -File $npmExe -Arguments @('run','build') -Label 'Build frontend' -Component 'frontend' }
     finally {
         if ($null -eq $previousApiBase) { Remove-Item Env:VITE_API_BASE_URL -ErrorAction SilentlyContinue }
         else { $env:VITE_API_BASE_URL = $previousApiBase }
@@ -980,8 +1008,7 @@ $newCaddy = @"
 "@
 $candidateCaddy = Join-Path $staging 'Caddyfile'
 Write-Utf8 $candidateCaddy $newCaddy
-& $caddyExe validate --config $candidateCaddy --adapter caddyfile
-Assert-Exit 'Validate Caddy configuration'
+Invoke-LoggedCommand -File $caddyExe -Arguments @('validate','--config',$candidateCaddy,'--adapter','caddyfile') -Label 'Validate Caddy configuration' -Component 'caddy'
 
 $services = @([string]$caddyService, [string]$frontendService, [string]$workerService, [string]$backendService)
 $runnerNames = @('deploy.ps1','runtime.config.json')
@@ -1011,8 +1038,8 @@ try {
     Remove-Item (Join-Path $backend '.venv') -Recurse -Force
     Push-Location $backend
     try {
-        & $pythonExe -m venv .venv; Assert-Exit 'Create final Python environment'
-        & (Join-Path $backend '.venv\Scripts\python.exe') -m pip install -r requirements.txt; Assert-Exit 'Install final backend dependencies'
+        Invoke-LoggedCommand -File $pythonExe -Arguments @('-m','venv','.venv') -Label 'Create final Python environment' -Component 'backend'
+        Invoke-LoggedCommand -File (Join-Path $backend '.venv\Scripts\python.exe') -Arguments @('-m','pip','install','--disable-pip-version-check','--progress-bar','off','-r','requirements.txt') -Label 'Install final backend dependencies' -Component 'backend'
     } finally { Pop-Location }
     Write-Utf8 $caddyfile $newCaddy
     # Install a stable copy of this one script; no source checkout is required at service startup.
