@@ -1,7 +1,5 @@
 name: Windows automatic rollback validation
 on:
-  push:
-    branches: [retire-patrol-worker]
   workflow_dispatch:
 permissions:
   contents: read
