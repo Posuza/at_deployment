@@ -73,14 +73,38 @@ function Get-DeploymentConfig {
     $cfg = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
     if ($cfg.PSObject.Properties['production'] -or $cfg.PSObject.Properties['development']) { throw 'Old nested config: back it up and retain only the desired environment object as deploy.config.json' }
     if ($cfg.Environment -notin @('production','development')) { throw 'Set Environment to production or development in deploy.config.json' }
-    foreach ($key in @('FrontendRepo','FrontendBranch','BackendRepo','BackendBranch','InstallRoot','MediaStoragePath','ApiPrefix','FrontendPort','BackendPort','CaddyPort','CaddyAdminPort','FrontendPublicUrl')) {
+    foreach ($key in @('FrontendRepo','FrontendBranch','BackendRepo','BackendBranch','InstallRoot','MediaStoragePath','ApiPrefix','FrontendPort','BackendPort','CaddyPort','CaddyAdminPort')) {
         if (-not $cfg.PSObject.Properties[$key]) { throw "Missing configuration property: $key" }
-        if ($key -notin @('FrontendPublicUrl') -and -not [string]$cfg.$key) { throw "Missing configuration value: $key" }
+        if (-not [string]$cfg.$key) { throw "Missing configuration value: $key" }
     }
     return $cfg
 }
 function Save-DeploymentConfig($cfg) {
+    $cfg.PSObject.Properties.Remove('FrontendPublicUrl')
     Save-LocalJson (Join-Path $PSScriptRoot 'deploy.config.json') $cfg
+}
+function Resolve-FrontendOrigin($cfg, [switch]$Prompt) {
+    $origin = ''
+    $runtimePath = Join-Path $cfg.InstallRoot 'runtime.config.json'
+    if (Test-Path -LiteralPath $runtimePath) {
+        $installed = Get-Content -LiteralPath $runtimePath -Raw | ConvertFrom-Json
+        $origin = [string]$installed.FrontendOrigin
+    }
+    if (-not $origin) {
+        $envPath = Join-Path $cfg.InstallRoot 'backend\.env'
+        if (Test-Path -LiteralPath $envPath) {
+            $lines = @(Get-Content -LiteralPath $envPath | Where-Object { $_ -match '^\s*FRONTEND_ORIGIN\s*=' })
+            if ($lines.Count -gt 1) { throw 'Multiple FRONTEND_ORIGIN values in installed backend .env; inspect before deploying' }
+            if ($lines.Count -eq 1) { $origin = ($lines[0] -replace '^\s*FRONTEND_ORIGIN\s*=\s*','').Trim().Trim('"').Trim("'") }
+        }
+    }
+    if (-not $origin) { $origin = [string]$cfg.FrontendPublicUrl } # Legacy config migration only.
+    if (-not $origin) { $origin = "http://$([System.Net.Dns]::GetHostName()):$($cfg.CaddyPort)" }
+    if ($Prompt) { $origin = Read-Setting 'Browser URL (Enter keeps detected or installed value)' $origin -Required }
+    $origin = $origin.Trim().TrimEnd('/')
+    $uri = $null
+    if (-not [Uri]::TryCreate($origin, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -notin @('http','https') -or $uri.AbsolutePath -ne '/' -or $uri.Query -or $uri.Fragment -or $uri.UserInfo -or $uri.IsLoopback) { throw 'Browser URL must be a reachable HTTP(S) origin, without credentials, path, query or fragment' }
+    return $uri.GetLeftPart([UriPartial]::Authority)
 }
 function Assert-ConfigIsolation($candidate) {
     $keys = @('FrontendPort','BackendPort','CaddyPort','CaddyAdminPort')
@@ -101,10 +125,6 @@ function Edit-DeploymentConfig($cfg, [string]$path, [string]$envName) {
     if ($cfg.InstallRoot -ne $oldRoot -and $defaultMedia -eq (Join-Path $oldRoot 'at_image')) { $defaultMedia = Join-Path $cfg.InstallRoot 'at_image' }
     $cfg.MediaStoragePath = Read-Setting 'Image storage' $defaultMedia -Required
     foreach ($key in @('FrontendPort','BackendPort','CaddyPort','CaddyAdminPort')) { $cfg.$key = [int](Read-Setting $key ([string]$cfg.$key) -Required) }
-    $origin = [string]$cfg.FrontendPublicUrl
-    if (-not $origin -or $origin -match 'localhost|127\.0\.0\.1') { $origin = "http://$([System.Net.Dns]::GetHostName()):$($cfg.CaddyPort)" }
-    $cfg.FrontendPublicUrl = (Read-Setting 'Public browser URL' $origin -Required).TrimEnd('/')
-    if ($cfg.FrontendPublicUrl -notmatch '^https?://[^/]+$' -or $cfg.FrontendPublicUrl -match 'localhost|127\.0\.0\.1') { throw 'Enter a browser reachable server origin (not localhost)' }
     Assert-ConfigIsolation $cfg
     Save-DeploymentConfig $cfg
     Write-Host "Configuration saved: $path" -ForegroundColor Green
@@ -193,7 +213,7 @@ function Show-DeploymentMenu([string]$initialEnvironment) {
         Write-Host ''
         Write-Host "ESS Attendance Deployment [$chosen]" -ForegroundColor Cyan
         Write-Host "Install root: $($summary.InstallRoot)"
-        Write-Host "Public URL: $($summary.FrontendPublicUrl)"
+        Write-Host "Browser URL: $(Resolve-FrontendOrigin $summary)"
         Write-Host '1. Install / Update'
         Write-Host '2. Update configuration'
         Write-Host '3. Update database / secrets'
@@ -253,10 +273,7 @@ if (-not ($DryRun -or $Status)) {
     Write-Host "Install path from configuration: $($config.InstallRoot)"
     Assert-ConfigIsolation $config
     Show-Preflight $config $Environment -RequireReady
-    if (-not $config.FrontendPublicUrl -or $config.FrontendPublicUrl -match 'localhost|127\.0\.0\.1') {
-        $config.FrontendPublicUrl = "http://$([System.Net.Dns]::GetHostName()):$($config.CaddyPort)"
-    }
-    if ($config.FrontendPublicUrl -notmatch '^https?://[^/]+$' -or $config.FrontendPublicUrl -match 'localhost|127\.0\.0\.1') { throw 'Invalid public URL; use the optional configuration menu to correct it' }
+    $frontendOrigin = Resolve-FrontendOrigin $config -Prompt:(-not $NonInteractive)
     Write-Host 'STEP 4: Confirm database and secrets' -ForegroundColor Cyan
     Write-Host "Secrets file: $secretsPath (values hidden)"
     if (-not $NonInteractive) {
@@ -269,7 +286,7 @@ if (-not ($DryRun -or $Status)) {
     $selected = $review
     Write-Host "Environment: $Environment"
     Write-Host "Install root: $($config.InstallRoot)"
-    Write-Host "Public URL: $($config.FrontendPublicUrl)"
+    Write-Host "Public URL: $frontendOrigin"
     Write-Host "Database host: $($selected.db.host):$($selected.db.port)"
     Write-Host "Database name: $($selected.db.name)"
     Write-Host "Database user: $($selected.db.user)"
@@ -408,9 +425,6 @@ if ($Status) {
     return
 }
 if ($config.ApiPrefix -ne '/api') { throw 'Attendance backend requires ApiPrefix /api' }
-if ($config.FrontendPublicUrl -and ($config.FrontendPublicUrl -notmatch '^https?://[^/]+$' -or $config.FrontendPublicUrl -match 'localhost|127\.0\.0\.1')) {
-    throw 'FrontendPublicUrl must be a browser reachable server origin without a trailing slash'
-}
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'Git is required' }
 if (-not $DryRun) {
     Assert-Path $secretsPath 'Deployment secrets'
@@ -433,7 +447,8 @@ if (-not $DryRun) {
 Write-Host "Source: $sourceRoot"
 Write-Host "Install: $installRoot"
 Write-Host "Image storage: $mediaStorage (via $uploadsAlias)"
-Write-Host "Public origin: $(if ($config.FrontendPublicUrl) { $config.FrontendPublicUrl } else { 'chosen on the Windows server during deployment' })"
+if ($DryRun) { $frontendOrigin = Resolve-FrontendOrigin $config }
+Write-Host "Public origin: $frontendOrigin"
 Write-Host "Frontend: 127.0.0.1:$($config.FrontendPort)"
 Write-Host "API: 127.0.0.1:$($config.BackendPort); Caddy: :$($config.CaddyPort); Admin: 127.0.0.1:$($config.CaddyAdminPort)"
 Write-Host 'Database: external MySQL service (connection read from deploy.secrets.json)'
@@ -442,16 +457,6 @@ if ($DryRun) {
     Sync-Repository ([string]$config.FrontendRepo) ([string]$config.FrontendBranch) $frontendSource
     Write-Host 'Dry run completed; no files, services, or database were changed.'
     exit 0
-}
-
-if (-not $config.FrontendPublicUrl) {
-    $serverHostName = [System.Net.Dns]::GetHostName()
-    $suggestedOrigin = "http://${serverHostName}:$($config.CaddyPort)"
-    $enteredOrigin = Read-Host "Public URL that users open [$suggestedOrigin]"
-    $config.FrontendPublicUrl = if ($enteredOrigin.Trim()) { $enteredOrigin.Trim().TrimEnd('/') } else { $suggestedOrigin }
-}
-if ($config.FrontendPublicUrl -notmatch '^https?://[^/]+$' -or $config.FrontendPublicUrl -match 'localhost|127\.0\.0\.1') {
-    throw 'FrontendPublicUrl must be a browser reachable server origin without a trailing slash'
 }
 
 $secrets = Get-Content $secretsPath -Raw | ConvertFrom-Json
@@ -513,8 +518,8 @@ $envLines = @(
     (Dotenv-Line 'DB_NAME' ([string]$secrets.db.name)),
     (Dotenv-Line 'DB_USER' ([string]$secrets.db.user)),
     (Dotenv-Line 'DB_PASSWORD' ([string]$secrets.db.password)),
-    (Dotenv-Line 'FRONTEND_ORIGIN' ([string]$config.FrontendPublicUrl)),
-    (Dotenv-Line 'FRONTEND_URL' ([string]$config.FrontendPublicUrl)),
+    (Dotenv-Line 'FRONTEND_ORIGIN' ([string]$frontendOrigin)),
+    (Dotenv-Line 'FRONTEND_URL' ([string]$frontendOrigin)),
     $jwtLine,
     (Dotenv-Line 'SMTP_HOST' ([string]$smtp.host)),
     "SMTP_PORT=$smtpPort",
@@ -630,7 +635,7 @@ try {
     $installedScript = Join-Path $installRoot 'deploy.ps1'
     if ([IO.Path]::GetFullPath($PSCommandPath) -eq [IO.Path]::GetFullPath($installedScript)) { throw 'Run deployment from the source deployment directory, not the installed service script' }
     Copy-Item -LiteralPath $PSCommandPath -Destination $installedScript -Force
-    $runtimeConfig = @{ FrontendPort = [int]$config.FrontendPort; BackendPort = [int]$config.BackendPort; NodeExe = $nodeExe }
+    $runtimeConfig = @{ FrontendPort = [int]$config.FrontendPort; BackendPort = [int]$config.BackendPort; NodeExe = $nodeExe; FrontendOrigin = $frontendOrigin }
     Write-Utf8 (Join-Path $installRoot 'runtime.config.json') ($runtimeConfig | ConvertTo-Json)
     Ensure-Service $frontendService $installedScript '-Mode Frontend'
     Ensure-Service $backendService $installedScript '-Mode Backend'
@@ -652,7 +657,7 @@ try {
             else { Write-Host "Retired worker unregistered: $workerService" -ForegroundColor Green }
         } catch { Write-Warning "Could not unregister retired worker: $workerService" }
     }
-    Write-Host "Deployment healthy at $($config.FrontendPublicUrl)" -ForegroundColor Green
+    Write-Host "Deployment healthy at $frontendOrigin" -ForegroundColor Green
     Write-Host "Backup: $backup"
 } catch {
     $failure = $_

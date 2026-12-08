@@ -2,7 +2,7 @@
 
 Three Servy services: frontend (Node static SPA server), backend (FastAPI), Caddy. The obsolete patrol report worker is stopped during deployment and unregistered only after successful health checks; existing files and exports are retained. Ports: frontend 3212, backend 8212, Caddy HTTP 9092, Caddy admin 2022. All except Caddy HTTP bind to loopback. API and uploads requests are forwarded unchanged to FastAPI. Frontend uses VITE_API_BASE_URL=same-origin; use the Caddy URL in browsers.
 
-Prerequisites: elevated Windows PowerShell 5.1, Git, Python, Node/npm, Servy CLI, internet for dependencies and Caddy download, prepared external MySQL schema. The script clones/fast-forwards clean production source checkouts in the parent directory; development uses a separate ess-ta-development-source subdirectory. No GitSync option. Set FrontendPublicUrl or enter it at deployment. For development use a separate install root, storage path, database and ports.
+Prerequisites: elevated Windows PowerShell 5.1, Git, Python, Node/npm, Servy CLI, internet for dependencies and Caddy download, prepared external MySQL schema. The script clones/fast-forwards clean production source checkouts in the parent directory; development uses a separate ess-ta-development-source subdirectory. No GitSync option. The browser URL is resolved automatically from the installed runtime or backend .env, then the legacy config if present, otherwise the Windows hostname and Caddy port. Interactive deployment allows confirming or changing it. It is stored in installed runtime.config.json and backend .env, not in the editable deployment config. For development use a separate install root, storage path, database and ports.
 
 Edit the single flat `deploy.config.json` and `deploy.secrets.json`. Copy only one complete object from `deploy.config.example.json` (a copy/paste reference, not parseable JSON). The active `Environment` and all repository, branch, port and path values come from the active config. The secrets file supplies all database settings (including db.name) and nested SMTP settings. The installer generates a JWT signing key on first installation and preserves the installed backend key on updates. Never commit real credentials.
 
@@ -20,7 +20,7 @@ Windows/Servy integration and complete MySQL schedule compatibility must be test
 
 The installer copies itself to InstallRoot\deploy.ps1 and writes a non-secret runtime.config.json. Servy starts the same installed script with -Mode Frontend, Backend or Caddy. Run deployment and status commands from the source deployment directory. The generated Node server and Caddyfile are still required application files, not extra PowerShell runners.
 
-Development defaults: frontend 3213, backend 8213, Caddy HTTP 9093, Caddy admin 2023, install root C:\ESS\Ess_TA_DEV. Verify these ports and the database are isolated before deploying. Existing production configuration defaults are preserved; restore any local production URL or path customization in the production section of deploy.config.json before deploying.
+Development defaults: frontend 3213, backend 8213, Caddy HTTP 9093, Caddy admin 2023, install root C:\ESS\Ess_TA_DEV. Verify these ports and the database are isolated before deploying. Preserve local path customizations in the active deploy.config.json. Existing public URLs are reused from the installed runtime or backend environment. For reverse-proxy domains, confirm the actual external browser URL during interactive deployment.
 
 ## Interactive installation
 
