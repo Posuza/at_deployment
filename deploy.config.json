@@ -10,6 +10,6 @@
     "CaddyAdminPort": 2022,
     "ApiPrefix": "/api",
     "FrontendPublicUrl": null,
-    "MediaStoragePath": "C:\\ESS\\ess_ta\\at_image",
+    "MediaStoragePath": "D:\\ESS\\ess_ta\\at_image",
     "InstallRoot": "C:\\ESS\\ess_ta"
 }

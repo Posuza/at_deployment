@@ -167,6 +167,9 @@ function Show-Preflight($cfg, [string]$envName, [switch]$RequireReady) {
     $drive = [IO.Path]::GetPathRoot([string]$cfg.InstallRoot)
     if (-not $drive -or -not (Test-Path -LiteralPath $drive)) { Write-Warning "[MISSING] Install drive $drive"; $missing += 'install drive' }
     else { Write-Host "[OK] Install drive $drive" -ForegroundColor Green }
+    $mediaDrive = [IO.Path]::GetPathRoot([string]$cfg.MediaStoragePath)
+    if (-not $mediaDrive -or -not (Test-Path -LiteralPath $mediaDrive)) { Write-Warning "[MISSING] Image storage drive $mediaDrive"; $missing += 'image storage drive' }
+    else { Write-Host "[OK] Image storage drive $mediaDrive" -ForegroundColor Green }
     $prefix = if ($envName -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
     foreach ($suffix in @('backend','frontend','caddy')) {
         $name = "$prefix-$suffix"
