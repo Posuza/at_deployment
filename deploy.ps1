@@ -72,7 +72,8 @@ function New-SecretKey {
 function Save-LocalJson($path, $value) {
     $tmp = "$path.tmp"
     [IO.File]::WriteAllText($tmp, ($value | ConvertTo-Json -Depth 12), (New-Object System.Text.UTF8Encoding($false)))
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    try { Move-Item -LiteralPath $tmp -Destination $path -Force }
+    finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } }
 }
 function Get-DefaultConfig([string]$envName) {
     $dev = $envName -eq 'development'
@@ -118,6 +119,8 @@ $configPath = Join-Path $here "$Environment.config.json"
 $secretsPath = Join-Path $here 'deploy.secrets.json'
 $config = if (Test-Path $configPath) { Get-Content $configPath -Raw | ConvertFrom-Json } else { Get-DefaultConfig $Environment }
 if ($config.Environment -ne $Environment) { throw 'Configuration environment mismatch' }
+$expectedBranch = if ($Environment -eq 'production') { 'main' } else { 'development' }
+if ($config.FrontendBranch -ne $expectedBranch -or $config.BackendBranch -ne $expectedBranch) { throw "Both source branches must be $expectedBranch for $Environment" }
 if (($DryRun -or $Status) -and ($Configure -or $ConfigureSecrets)) { throw 'Do not combine configuration changes with DryRun or Status' }
 if ($NonInteractive -and ($Configure -or $ConfigureSecrets)) { throw 'Configuration requires interactive input' }
 if ($Configure) { Edit-DeploymentConfig $config $configPath $Environment; return }
@@ -527,7 +530,7 @@ function Assert-SecretIsolation($doc) {
     $d = $doc.development
     if ($p -and $d -and $p.db -and $d.db) {
         if ([string]$p.db.host -eq [string]$d.db.host -and [int]$p.db.port -eq [int]$d.db.port -and [string]$p.db.name -eq [string]$d.db.name) { throw 'Production and development cannot use the same configured database' }
-        if ($p.JwtSecretKey -eq $d.JwtSecretKey -or $p.ReportExportQueueKey -eq $d.ReportExportQueueKey) { throw 'Production and development must use different signing and queue keys' }
+        if (($p.JwtSecretKey -and $p.JwtSecretKey -notmatch '^REPLACE_' -and $p.JwtSecretKey -eq $d.JwtSecretKey) -or ($p.ReportExportQueueKey -and $p.ReportExportQueueKey -notmatch '^REPLACE_' -and $p.ReportExportQueueKey -eq $d.ReportExportQueueKey)) { throw 'Production and development must use different signing and queue keys' }
     }
 }
 function Initialize-DeploymentSecrets([string]$path, [string]$envName, [switch]$Edit, [switch]$NoPrompt) {
