@@ -40,6 +40,8 @@ if ($Mode -ne 'Deploy') {
     exit 1
 }
 
+function Write-Step([string]$message) { Write-Host "`n[*] $message" -ForegroundColor Yellow }
+function Write-Success([string]$message) { Write-Host "    [OK] $message" -ForegroundColor Green }
 function Read-Setting([string]$label, [string]$current, [switch]$Secret, [switch]$Required) {
     do {
         if ($Secret) {
@@ -253,6 +255,10 @@ function Show-DeploymentMenu([string]$initialEnvironment) {
         Write-Host "Install root: $($summary.InstallRoot)"
         Write-Host "Browser URL: $(Resolve-FrontendOrigin $summary)"
         Write-Host "Image storage: $($summary.MediaStoragePath)"
+        $statePath = Join-Path $summary.InstallRoot 'deployment-state.json'
+        if (Test-Path -LiteralPath $statePath) {
+            try { $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json; Write-Host "Deployment: $($state.current.versionName)" -ForegroundColor Green } catch { Write-Warning 'Cannot read deployment history' }
+        }
         Write-Host '1. Install / Update'
         Write-Host '2. Update configuration'
         Write-Host '3. Update database / secrets'
@@ -307,16 +313,25 @@ if ($NonInteractive -and ($Configure -or $ConfigureSecrets)) { throw 'Configurat
 if ($Configure) { Edit-DeploymentConfig $config $configPath $Environment; return }
 if ($ConfigureSecrets) { Initialize-DeploymentSecrets $secretsPath $Environment -Edit -NoPrompt:$NonInteractive; return }
 if (-not ($DryRun -or $Status)) {
+    Write-Step 'Checking network access'
+    $oldProgress = $ProgressPreference
+    try {
+        $ProgressPreference = 'SilentlyContinue'
+        Invoke-WebRequest -Uri 'https://github.com' -UseBasicParsing -TimeoutSec 10 | Out-Null
+        Write-Success 'Internet: OK'
+    } catch {
+        Write-Warning 'GitHub network check failed; dependency downloads may fail.'
+        if ($NonInteractive -or (Read-Host 'Continue without network verification? (y/N)') -ne 'y') { return }
+    } finally { $ProgressPreference = $oldProgress }
     Test-SystemPrerequisites
-    Write-Host "STEP 2: Environment selected: $Environment" -ForegroundColor Cyan
-    Write-Host 'STEP 3: Installation root' -ForegroundColor Cyan
+    Write-Step "Environment: $Environment"
     if (-not ($NonInteractive -or $DriveConfirmed)) { if (-not (Select-InstallDrive $config $Environment)) { Write-Host 'Cancelled.'; return } }
     Write-Host "Install path from configuration: $($config.InstallRoot)"
     Assert-ConfigIsolation $config
-    Show-Preflight $config $Environment -RequireReady
+    foreach ($path in @($config.InstallRoot,$config.MediaStoragePath)) {
+        if (-not (Test-Path -LiteralPath ([IO.Path]::GetPathRoot([string]$path)))) { throw "Configured drive unavailable: $path" }
+    }
     $frontendOrigin = Resolve-FrontendOrigin $config -Prompt:(-not $NonInteractive)
-    Write-Host 'STEP 4: Confirm database and secrets' -ForegroundColor Cyan
-    Write-Host "Secrets file: $secretsPath (values hidden)"
     Initialize-DeploymentSecrets $secretsPath $Environment -NoPrompt:$NonInteractive
     Write-Host "Environment: $Environment"
     Write-Host "Install root: $($config.InstallRoot)"
@@ -326,10 +341,9 @@ if (-not ($DryRun -or $Status)) {
         if (-not (Confirm-DeploymentCredentials $secretsPath)) { Write-Host 'Cancelled. No application or service changes made.'; return }
     }
     if (-not $NonInteractive) { Save-DeploymentConfig $config }
-    Write-Host 'STEP 5: Install / Update' -ForegroundColor Cyan
+    Write-Step 'Preparing complete deployment'
 }
-$sourceRoot = Split-Path $here -Parent
-if ($Environment -eq 'development') { $sourceRoot = Join-Path $sourceRoot 'ess-ta-development-source' }
+$sourceRoot = Join-Path $config.InstallRoot 'source'
 $installRoot = [IO.Path]::GetFullPath($config.InstallRoot)
 if ([IO.Path]::GetFullPath($PSCommandPath) -eq (Join-Path $installRoot 'deploy.ps1')) { throw 'Run deployment from the source deployment directory' }
 $environmentName = ([string]$config.Environment).Trim().ToLowerInvariant()
@@ -397,13 +411,14 @@ function Sync-Repository([string]$url, [string]$branch, [string]$destination) {
     }
 }
 function Ensure-Service([string]$name, [string]$script, [string]$arguments) {
-    if (Get-Service -Name $name -ErrorAction SilentlyContinue) { return }
+    if (Get-Service -Name $name -ErrorAction SilentlyContinue) { Write-Success "Service registration retained: $name"; return }
     $powerShell = (Get-Command powershell.exe -ErrorAction Stop).Source
     $parameters = "-NoProfile -ExecutionPolicy Bypass -File `"$script`" $arguments"
     & servy-cli install --name="$name" --path="$powerShell" --params="$parameters"
     Assert-Exit "Install service $name"
     if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { throw "Service $name was not registered" }
     $script:createdServices += $name
+    Write-Success "Service registered: $name"
 }
 function Initialize-MediaStorage {
     if ($mediaStorage -eq $uploadsAlias -or $mediaStorage.StartsWith($uploadsAlias + '\', [StringComparison]::OrdinalIgnoreCase) -or $uploadsAlias.StartsWith($mediaStorage + '\', [StringComparison]::OrdinalIgnoreCase)) {
@@ -434,10 +449,11 @@ function Initialize-MediaStorage {
     }
 }
 function Wait-Health([string]$url) {
+    Write-Step "Health check: $url"
     for ($attempt = 0; $attempt -lt 20; $attempt++) {
         try {
             $response = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 2
-            if ($response.StatusCode -eq 200) { return }
+            if ($response.StatusCode -eq 200) { Write-Success "HTTP 200: $url"; return }
         } catch { }
         Start-Sleep -Seconds 1
     }
@@ -493,18 +509,31 @@ $secrets = Get-Content $secretsPath -Raw | ConvertFrom-Json
 if (-not $secrets.db -or [string]$secrets.db.host -match '^REPLACE_|^$' -or [string]$secrets.db.name -match '^REPLACE_|^$' -or [string]$secrets.db.user -match '^REPLACE_|^$' -or [string]$secrets.db.password -match '^REPLACE_|^$' -or [int]$secrets.db.port -lt 1 -or [int]$secrets.db.port -gt 65535) {
     throw 'Set db.host, db.port, db.name, db.user, and db.password in deploy.secrets.json'
 }
+Write-Step 'Synchronizing backend repository'
 Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource
+$backendCommit = (& git -C $backendSource rev-parse HEAD).Trim()
+Assert-Exit 'Read backend revision'
+Write-Success "Backend commit: $backendCommit"
+Write-Step 'Synchronizing frontend repository'
 Sync-Repository ([string]$config.FrontendRepo) ([string]$config.FrontendBranch) $frontendSource
+$frontendCommit = (& git -C $frontendSource rev-parse HEAD).Trim()
+Assert-Exit 'Read frontend revision'
+Write-Success "Frontend commit: $frontendCommit"
 Assert-Path (Join-Path $backendSource 'requirements.txt') 'Python requirements'
 Assert-Path (Join-Path $frontendSource 'package-lock.json') 'npm lockfile'
 
 New-Item -ItemType Directory -Path $installRoot, (Join-Path $installRoot 'caddy'), (Join-Path $installRoot 'exports'), $staging, $backup -Force | Out-Null
 if (-not (Test-Path $caddyExe)) {
     if (-not [Environment]::Is64BitOperatingSystem) { throw 'Automatic Caddy download requires 64-bit Windows' }
-    Invoke-WebRequest -Uri 'https://caddyserver.com/api/download?os=windows&arch=amd64' -OutFile $caddyExe -UseBasicParsing
+    Write-Step 'Downloading Caddy for Windows'
+    $oldProgress = $ProgressPreference
+    try { $ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -Uri 'https://caddyserver.com/api/download?os=windows&arch=amd64' -OutFile $caddyExe -UseBasicParsing }
+    finally { $ProgressPreference = $oldProgress }
+    Write-Success 'Caddy downloaded'
 }
 & $caddyExe version
 Assert-Exit 'Validate Caddy executable'
+Write-Step 'Staging application files'
 Copy-Source $backendSource $backendStage
 Copy-Source $frontendSource $frontendStage
 
@@ -561,6 +590,7 @@ $envLines = @(
 Write-Utf8 (Join-Path $backendStage '.env') ($envLines -join "`n")
 Write-Utf8 (Join-Path $frontendStage '.env.production') "VITE_API_BASE_URL=same-origin`n"
 
+Write-Step 'Backend: creating Python environment and installing dependencies'
 Push-Location $backendStage
 try {
     & $pythonExe -m venv .venv; Assert-Exit 'Create Python environment'
@@ -570,6 +600,8 @@ try {
     & (Join-Path $backendStage '.venv\Scripts\python.exe') -c "from sqlalchemy import text; from app.core.database import engine; connection=engine.connect(); print(connection.execute(text('SELECT 1')).scalar()); connection.close()"
     Assert-Exit 'Connect to MySQL service'
 } finally { Pop-Location }
+Write-Success 'Backend configuration and MySQL connection verified'
+Write-Step 'Frontend: installing npm dependencies and building'
 Push-Location $frontendStage
 try {
     & $npmExe ci; Assert-Exit 'Install frontend dependencies'
@@ -582,6 +614,8 @@ try {
     }
 } finally { Pop-Location }
 
+Write-Success 'Frontend build completed'
+Write-Step 'Generating frontend runtime and Caddy routing'
 Write-Utf8 (Join-Path $frontendStage 'serve-frontend.cjs') @'
 const http = require('node:http');
 const fs = require('node:fs');
@@ -642,6 +676,7 @@ try {
         $runnerPath = Join-Path $installRoot $runner
         if (Test-Path $runnerPath) { Copy-Item $runnerPath (Join-Path $backup $runner) }
     }
+    Write-Step 'Stopping services and activating candidate (automatic rollback enabled)'
     $swapStarted = $true
     foreach ($name in $services) {
         $service = Get-Service -Name $name -ErrorAction SilentlyContinue
@@ -654,6 +689,7 @@ try {
     Move-Item $backendStage $backend; $backendMoved = $true
     if (Test-Path $frontend) { Move-Item $frontend (Join-Path $backup 'frontend') }
     Move-Item $frontendStage $frontend; $frontendMoved = $true
+    Write-Step 'Preparing final backend environment'
     Remove-Item (Join-Path $backend '.venv') -Recurse -Force
     Push-Location $backend
     try {
@@ -667,9 +703,11 @@ try {
     Copy-Item -LiteralPath $PSCommandPath -Destination $installedScript -Force
     $runtimeConfig = @{ FrontendPort = [int]$config.FrontendPort; BackendPort = [int]$config.BackendPort; NodeExe = $nodeExe; FrontendOrigin = $frontendOrigin }
     Write-Utf8 (Join-Path $installRoot 'runtime.config.json') ($runtimeConfig | ConvertTo-Json)
+    Write-Step 'Registering Windows services'
     Ensure-Service $frontendService $installedScript '-Mode Frontend'
     Ensure-Service $backendService $installedScript '-Mode Backend'
     Ensure-Service $caddyService $installedScript '-Mode Caddy'
+    Write-Step 'Starting backend, frontend and Caddy'
     Start-Service -Name $backendService
     Wait-Health "http://127.0.0.1:$($config.BackendPort)/health"
     Start-Service -Name $frontendService
@@ -687,11 +725,23 @@ try {
             else { Write-Host "Retired worker unregistered: $workerService" -ForegroundColor Green }
         } catch { Write-Warning "Could not unregister retired worker: $workerService" }
     }
-    Write-Host "Deployment healthy at $frontendOrigin" -ForegroundColor Green
+    # Record only healthy deployments. History is informational; no manual restore is implied.
+    try {
+        $statePath = Join-Path $installRoot 'deployment-state.json'
+        $history = @()
+        if (Test-Path -LiteralPath $statePath) { $history = @((Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json).versions) }
+        $version = "v$($history.Count + 1)"
+        $record = [pscustomobject]@{ versionName=$version; deployedAt=(Get-Date).ToString('o'); backendCommit=$backendCommit; frontendCommit=$frontendCommit; backupPath=$backup; environment=$Environment }
+        Save-LocalJson $statePath ([pscustomobject]@{ current=$record; versions=@($history + $record) })
+        Write-Success "Deployment version: $version"
+    } catch { Write-Warning "Deployment healthy but version record could not be saved: $_" }
+    Write-Success "Deployment healthy at $frontendOrigin"
     Write-Host "Backup: $backup"
 } catch {
     $failure = $_
+    Write-Warning "Deployment failed: $($failure.Exception.Message)"
     if (-not $swapStarted) { throw $failure }
+    Write-Step 'Restoring previous application and service state'
     foreach ($name in $services) {
         $service = Get-Service -Name $name -ErrorAction SilentlyContinue
         if ($service -and $service.Status -ne 'Stopped') { Stop-Service -Name $name -Force -ErrorAction SilentlyContinue }
