@@ -156,7 +156,8 @@ trap {
         Write-DeployLog 'ERROR' $originalError.Exception.Message
         Write-Host "Deployment log: $script:deployLog" -ForegroundColor Yellow
     }
-    Write-Host ("ERROR: " + $originalError.Exception.Message) -ForegroundColor Red
+    if (-not $script:reportedDeploymentFailure) { Write-Host ("ERROR: " + $originalError.Exception.Message) -ForegroundColor Red }
+    if ($script:verifiedRollbackFailure) { exit 2 }
     exit 1
 }
 function Get-HealthEndpointName([string]$url, $cfg) {
@@ -460,7 +461,8 @@ function Initialize-DeploymentSecrets([string]$path, [string]$envName, [switch]$
 }
 function Invoke-MenuChild([string]$envName, [string[]]$arguments) {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Environment $envName @arguments
-    if ($LASTEXITCODE -ne 0) { Write-Warning "Operation returned exit code $LASTEXITCODE" }
+    if ($LASTEXITCODE -eq 2) { Write-Host 'Update failed; previous working deployment remains active.' -ForegroundColor Yellow }
+    elseif ($LASTEXITCODE -ne 0) { Write-Warning "Operation returned exit code $LASTEXITCODE" }
 }
 
 function Test-SystemPrerequisites {
@@ -1494,6 +1496,8 @@ try {
             foreach ($url in $healthUrls) { Wait-Health $url }
             $recoveryVerified = $true
             Write-Success "Automatic rollback verified. Deployment remains $($priorState.current.versionName)."
+            $script:reportedDeploymentFailure = $true
+            $script:verifiedRollbackFailure = $true
         } else { Write-Warning "Previous files restored; prior service state was not fully running. Health not confirmed." }
     } else { Write-Warning 'First installation failed; no prior successful version exists.'; $recoveryVerified = $true }
     throw $failure
@@ -1505,8 +1509,14 @@ try {
 }
 } catch {
     if (-not $swapStarted) {
-        Write-Warning 'Candidate preparation failed before service activation. Existing application and deployment version unchanged; no rollback required.'
-        Write-DeployLog 'WARN' 'Candidate rejected before service activation.'
+        $candidateFailure = $_.Exception.Message
+        $label = if ($candidateFailure -match 'Build frontend failed') { 'Frontend candidate build failed.' } else { "Candidate preparation failed: $candidateFailure" }
+        Write-Host "[ERROR] $label" -ForegroundColor Red
+        Write-Host '[WARNING] No live component was changed; no rollback is required.' -ForegroundColor Yellow
+        Write-DeployLog 'ERROR' $candidateFailure
+        Write-DeployLog 'WARN' 'No live component was changed; no rollback is required.'
+        $script:reportedDeploymentFailure = $true
+        $script:candidateRejected = $true
     }
     throw
 } finally {
@@ -1515,5 +1525,9 @@ try {
             Remove-InstallTreeSafely $staging
             Write-Host '    [OK] Temporary staging files removed.' -ForegroundColor Green
         } catch { Write-Warning "Staging cleanup failed: $staging" }
+    }
+    if ($script:candidateRejected) {
+        if ($priorState) { Write-Host "    [OK] Current deployment remains $($priorState.current.versionName)." -ForegroundColor Green }
+        else { Write-Host '    No successful deployment exists yet.' -ForegroundColor Yellow }
     }
 }
