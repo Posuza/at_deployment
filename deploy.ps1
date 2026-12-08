@@ -7,37 +7,47 @@ param([switch]$DryRun, [switch]$Status, [switch]$Configure, [switch]$ConfigureSe
 $ErrorActionPreference = 'Stop'
 # Service modes never execute deployment or read deployment credentials.
 if ($Mode -ne 'Deploy') {
-    $runtime = Get-Content (Join-Path $PSScriptRoot 'runtime.config.json') -Raw | ConvertFrom-Json
     $InstallRoot = $PSScriptRoot
-    $NodeExe = [string]$runtime.NodeExe
-    $CaddyExe = Join-Path $InstallRoot 'caddy\caddy.exe'
-    switch ($Mode) {
-    Frontend {
-        $Port = [int]$runtime.FrontendPort
-        $ErrorActionPreference = 'Stop'
-        Set-Location (Join-Path $InstallRoot 'frontend')
-        $logs = Join-Path $InstallRoot 'logs\frontend'
-        New-Item -ItemType Directory -Path $logs -Force | Out-Null
-        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
-        $process = Start-Process -FilePath $NodeExe -ArgumentList @('serve-frontend.cjs', "$Port") -WorkingDirectory (Get-Location).Path -RedirectStandardOutput (Join-Path $logs "stdout-$stamp.log") -RedirectStandardError (Join-Path $logs "stderr-$stamp.log") -NoNewWindow -PassThru -Wait
-        exit $process.ExitCode
+    $component = $Mode.ToLowerInvariant()
+    $logs = Join-Path $InstallRoot ("logs\" + $component)
+    New-Item -ItemType Directory -Path $logs -Force | Out-Null
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+    $out = Join-Path $logs ($component + "_stdout_" + $stamp + ".log")
+    $err = Join-Path $logs ($component + "_stderr_" + $stamp + ".log")
+    $serviceLog = Join-Path $logs ($component + "_service_" + $stamp + ".log")
+    $exitCode = 1
+    try {
+        Add-Content -LiteralPath $serviceLog -Encoding UTF8 -Value "$(Get-Date -Format o) START $component"
+        $runtime = Get-Content -LiteralPath (Join-Path $InstallRoot 'runtime.config.json') -Raw | ConvertFrom-Json
+        switch ($Mode) {
+            Frontend {
+                $file = [string]$runtime.NodeExe
+                $working = Join-Path $InstallRoot 'frontend'
+                $arguments = @('serve-frontend.cjs', [string]$runtime.FrontendPort)
+            }
+            Backend {
+                $working = Join-Path $InstallRoot 'backend'
+                $file = Join-Path $working '.venv\Scripts\python.exe'
+                $arguments = @('-m','uvicorn','app.main:app','--host','127.0.0.1','--port',[string]$runtime.BackendPort,'--no-use-colors')
+                if ($runtime.MediaStoragePath) {
+                    $env:MEDIA_STORAGE_PATH = [string]$runtime.MediaStoragePath
+                }
+                $env:PYTHONUNBUFFERED = '1'
+            }
+            Caddy {
+                $working = $InstallRoot
+                $file = Join-Path $InstallRoot 'caddy\caddy.exe'
+                $arguments = @('run','--config',('"' + (Join-Path $InstallRoot 'Caddyfile') + '"'),'--adapter','caddyfile')
+            }
+        }
+        $process = Start-Process -FilePath $file -ArgumentList $arguments -WorkingDirectory $working -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow -PassThru -Wait
+        $exitCode = $process.ExitCode
+    } catch {
+        Add-Content -LiteralPath $serviceLog -Encoding UTF8 -Value "$(Get-Date -Format o) ERROR $($_.Exception.Message)"
+    } finally {
+        Add-Content -LiteralPath $serviceLog -Encoding UTF8 -Value "$(Get-Date -Format o) EXIT $exitCode"
     }
-    Backend {
-        $Port = [int]$runtime.BackendPort
-        $ErrorActionPreference = 'Stop'
-        Set-Location (Join-Path $InstallRoot 'backend')
-        $python = Join-Path $InstallRoot 'backend\.venv\Scripts\python.exe'
-        & $python -m uvicorn app.main:app --host 127.0.0.1 --port $Port --no-use-colors
-        exit $LASTEXITCODE
-    }
-    Caddy {
-        $ErrorActionPreference = 'Stop'
-        Set-Location $InstallRoot
-        & $CaddyExe run --config (Join-Path $InstallRoot 'Caddyfile') --adapter caddyfile
-        exit $LASTEXITCODE
-    }
-    }
-    exit 1
+    exit $exitCode
 }
 
 trap {
@@ -82,7 +92,12 @@ function Start-Spinner([string]$message) {
         $frames = @('|','/','-','\')
         $i = 0
         while ($true) {
-            [Console]::Write(("{0}    {1} {2}" -f [char]13,$frames[$i % 4],$label))
+            $line = ("    {0} {1}" -f $frames[$i % 4],$label)
+            try {
+                $width = [Math]::Max(1,[Console]::BufferWidth - 1)
+                if ($line.Length -gt $width) { $line = $line.Substring(0,$width) }
+                [Console]::Write(("{0}{1}" -f [char]13,$line))
+            } catch { break }
             Start-Sleep -Milliseconds 150
             $i++
         }
@@ -95,7 +110,11 @@ function Stop-Spinner {
     try { $script:spinnerPS.Dispose() } catch {}
     $script:spinnerPS = $null
     $script:spinnerAsync = $null
-    [Console]::Write(("{0}{1}{0}" -f [char]13,(' ' * 90)))
+    try {
+        $width = [Math]::Max(1, [Console]::BufferWidth - 1)
+        [Console]::Write(("{0}{1}{0}" -f [char]13,(' ' * $width)))
+        [Console]::WriteLine()
+    } catch { Write-Host '' }
 }
 function Write-Step([string]$message) { Write-Host ""; Write-Host "[*] $message" -ForegroundColor Yellow; Write-DeployLog 'STEP' $message }
 function Write-Success([string]$message) { Write-Host "    [OK] $message" -ForegroundColor Green; Write-DeployLog 'OK' $message }
@@ -962,6 +981,7 @@ $envLines = @(
     (Dotenv-Line 'SMTP_USER' ([string]$smtp.user)),
     (Dotenv-Line 'SMTP_PASS' ([string]$smtp.pass)),
     (Dotenv-Line 'EMAIL_FROM' ([string]$smtp.from)),
+    (Dotenv-Line 'MEDIA_STORAGE_PATH' $mediaStorage),
     (Dotenv-Line 'REPORT_EXPORT_ROOT' (Join-Path $installRoot 'exports'))
 )
 Write-Utf8 (Join-Path $backendStage '.env') ($envLines -join "`n")
@@ -972,7 +992,7 @@ Push-Location $backendStage
 try {
     Invoke-LoggedCommand -File $pythonExe -Arguments @('-m','venv','.venv') -Label 'Create Python environment' -Component 'backend'
     Invoke-LoggedCommand -File (Join-Path $backendStage '.venv\Scripts\python.exe') -Arguments @('-m','pip','install','--disable-pip-version-check','--progress-bar','off','-r','requirements.txt') -Label 'Install backend dependencies' -Component 'backend'
-    Invoke-LoggedCommand -File (Join-Path $backendStage '.venv\Scripts\python.exe') -Arguments @('-c',"from app.core.config import settings; assert settings.DB_DRIVER == 'mysql'") -Label 'Validate backend MySQL configuration' -Component 'backend' -Sensitive
+    Invoke-LoggedCommand -File (Join-Path $backendStage '.venv\Scripts\python.exe') -Arguments @('-c',"from app.core.config import settings; assert settings.DB_DRIVER == 'mysql'; assert settings.MEDIA_STORAGE_PATH; from app.services.image_storage import ImageStorageService; assert ImageStorageService.UPLOAD_ROOT == settings.media_storage_path") -Label 'Validate backend MySQL and configured media storage' -Component 'backend' -Sensitive
     Invoke-LoggedCommand -File (Join-Path $backendStage '.venv\Scripts\python.exe') -Arguments @('-c',"from sqlalchemy import text; from app.core.database import engine; connection=engine.connect(); print(connection.execute(text('SELECT 1')).scalar()); connection.close()") -Label 'Connect to MySQL service' -Component 'backend' -Sensitive
 } finally { Pop-Location }
 Write-Success 'Backend configuration and MySQL connection verified'
@@ -1059,6 +1079,14 @@ try {
     $legacyUploads = Join-Path $backend 'uploads'
     if ((Test-Path $legacyUploads) -and @(Get-ChildItem -LiteralPath $legacyUploads -Force).Count -gt 0) { throw 'Legacy backend/uploads contains files; reconcile them into persistent storage before deployment' }
     Initialize-MediaStorage
+    $probe = Join-Path $mediaStorage (".deployment-probe-" + [guid]::NewGuid().ToString('N'))
+    try {
+        [IO.File]::WriteAllText($probe,'media storage verification')
+        if (-not (Test-Path -LiteralPath $probe -PathType Leaf)) { throw 'Media storage write verification failed' }
+    } finally {
+        if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe -Force -ErrorAction Stop }
+    }
+    Write-Success "Physical image storage writable: $mediaStorage"
     if (Test-Path $backend) { Move-Item $backend (Join-Path $backup 'backend') }
     Move-Item $backendStage $backend; $backendMoved = $true
     if (Test-Path $frontend) { Move-Item $frontend (Join-Path $backup 'frontend') }
@@ -1075,7 +1103,7 @@ try {
     $installedScript = Join-Path $installRoot 'deploy.ps1'
     if ([IO.Path]::GetFullPath($PSCommandPath) -eq [IO.Path]::GetFullPath($installedScript)) { throw 'Run deployment from the source deployment directory, not the installed service script' }
     Copy-Item -LiteralPath $PSCommandPath -Destination $installedScript -Force
-    $runtimeConfig = @{ FrontendPort = [int]$config.FrontendPort; BackendPort = [int]$config.BackendPort; NodeExe = $nodeExe; FrontendOrigin = $frontendOrigin }
+    $runtimeConfig = @{ FrontendPort = [int]$config.FrontendPort; BackendPort = [int]$config.BackendPort; NodeExe = $nodeExe; FrontendOrigin = $frontendOrigin; MediaStoragePath = $mediaStorage }
     Write-Utf8 (Join-Path $installRoot 'runtime.config.json') ($runtimeConfig | ConvertTo-Json)
     Write-Step 'Registering Windows services'
     Ensure-Service $frontendService $installedScript '-Mode Frontend'
