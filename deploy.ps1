@@ -2,7 +2,7 @@
 #Requires -RunAsAdministrator
 param([switch]$DryRun, [switch]$Status, [switch]$Configure, [switch]$ConfigureSecrets, [switch]$NonInteractive,
     [ValidateSet('production','development')][string]$Environment = 'production',
-    [ValidateSet('Deploy','Frontend','Backend','Worker','Caddy')][string]$Mode = 'Deploy')
+    [ValidateSet('Deploy','Frontend','Backend','Caddy')][string]$Mode = 'Deploy')
 
 $ErrorActionPreference = 'Stop'
 # Service modes never execute deployment or read deployment credentials.
@@ -28,13 +28,6 @@ if ($Mode -ne 'Deploy') {
         Set-Location (Join-Path $InstallRoot 'backend')
         $python = Join-Path $InstallRoot 'backend\.venv\Scripts\python.exe'
         & $python -m uvicorn app.main:app --host 127.0.0.1 --port $Port --no-use-colors
-        exit $LASTEXITCODE
-    }
-    Worker {
-        $ErrorActionPreference = 'Stop'
-        Set-Location (Join-Path $InstallRoot 'backend')
-        $python = Join-Path $InstallRoot 'backend\.venv\Scripts\python.exe'
-        & $python -m app.workers.patrol_report_export_worker
         exit $LASTEXITCODE
     }
     Caddy {
@@ -217,7 +210,7 @@ function Show-Preflight($cfg, [string]$envName, [switch]$RequireReady) {
     if (-not $drive -or -not (Test-Path -LiteralPath $drive)) { Write-Warning "[MISSING] Install drive $drive"; $missing += 'install drive' }
     else { Write-Host "[OK] Install drive $drive" -ForegroundColor Green }
     $prefix = if ($envName -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
-    foreach ($suffix in @('backend','report-worker','frontend','caddy')) {
+    foreach ($suffix in @('backend','frontend','caddy')) {
         $name = "$prefix-$suffix"
         $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
         $state = if ($svc) { $svc.Status } else { 'Not installed' }
@@ -264,7 +257,7 @@ function Show-DeploymentMenu([string]$initialEnvironment) {
                 '9' { $chosen = if ($chosen -eq 'production') { 'development' } else { 'production' } }
                 { $_ -in @('5','6','7') } {
                     $prefix = if ($chosen -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
-                    $names = @("$prefix-backend","$prefix-report-worker","$prefix-frontend","$prefix-caddy")
+                    $names = @("$prefix-backend","$prefix-frontend","$prefix-caddy")
                     foreach ($name in $names) { if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { throw "Service not installed: $name" } }
                     if ($choice -in @('6','7')) { for ($i=$names.Count-1; $i -ge 0; $i--) { Stop-Service -Name $names[$i] -ErrorAction Stop } }
                     if ($choice -in @('5','7')) { foreach ($name in $names) { Start-Service -Name $name -ErrorAction Stop } }
@@ -454,7 +447,8 @@ function Wait-Health([string]$url) {
 $ports = @([int]$config.FrontendPort, [int]$config.BackendPort, [int]$config.CaddyPort, [int]$config.CaddyAdminPort)
 if (@($ports | Where-Object { $_ -lt 1 -or $_ -gt 65535 }).Count -gt 0 -or @($ports | Select-Object -Unique).Count -ne 4) { throw 'FrontendPort, BackendPort, CaddyPort and CaddyAdminPort must be valid and distinct' }
 if ($Status) {
-    Get-Service -Name @($frontendService,$backendService,$workerService,$caddyService) -ErrorAction SilentlyContinue
+    Get-Service -Name @($frontendService,$backendService,$caddyService) -ErrorAction SilentlyContinue
+    if (Get-Service -Name $workerService -ErrorAction SilentlyContinue) { Write-Warning "Legacy worker remains registered: $workerService (retired on successful deployment)" }
     foreach ($url in @("http://127.0.0.1:$($config.FrontendPort)/", "http://127.0.0.1:$($config.BackendPort)/health", "http://127.0.0.1:$($config.CaddyPort)/api/health", "http://127.0.0.1:$($config.CaddyPort)/", "http://127.0.0.1:$($config.CaddyAdminPort)/config/")) {
         try { Write-Host "$url : $((Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 5).StatusCode)" } catch { Write-Warning "$url : unavailable" }
     }
@@ -681,18 +675,24 @@ try {
     Write-Utf8 (Join-Path $installRoot 'runtime.config.json') ($runtimeConfig | ConvertTo-Json)
     Ensure-Service $frontendService $installedScript '-Mode Frontend'
     Ensure-Service $backendService $installedScript '-Mode Backend'
-    Ensure-Service $workerService $installedScript '-Mode Worker'
     Ensure-Service $caddyService $installedScript '-Mode Caddy'
     Start-Service -Name $backendService
     Wait-Health "http://127.0.0.1:$($config.BackendPort)/health"
-    Start-Service -Name $workerService
-    if ((Get-Service -Name $workerService).Status -ne 'Running') { throw 'Report worker did not start' }
     Start-Service -Name $frontendService
     Wait-Health "http://127.0.0.1:$($config.FrontendPort)/"
     Start-Service -Name $caddyService
     Wait-Health "http://127.0.0.1:$($config.CaddyPort)$($config.ApiPrefix)/health"
     Wait-Health "http://127.0.0.1:$($config.CaddyPort)/"
     Wait-Health "http://127.0.0.1:$($config.CaddyAdminPort)/config/"
+    # Retire the obsolete worker only after the replacement deployment is healthy.
+    # Keep its files, database and exports. Before this point rollback can restore the prior service.
+    if (Get-Service -Name $workerService -ErrorAction SilentlyContinue) {
+        try {
+            & sc.exe delete $workerService | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Warning "Retired worker is stopped but could not be unregistered: $workerService" }
+            else { Write-Host "Retired worker unregistered: $workerService" -ForegroundColor Green }
+        } catch { Write-Warning "Could not unregister retired worker: $workerService" }
+    }
     Write-Host "Deployment healthy at $($config.FrontendPublicUrl)" -ForegroundColor Green
     Write-Host "Backup: $backup"
 } catch {
