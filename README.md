@@ -4,7 +4,7 @@ Three Servy services: frontend (Node static SPA server), backend (FastAPI), Cadd
 
 Prerequisites: elevated Windows PowerShell 5.1, Git, Python, Node/npm, Servy CLI, internet for dependencies and Caddy download, prepared external MySQL schema. The script clones/fast-forwards clean production source checkouts in the parent directory; development uses a separate ess-ta-development-source subdirectory. No GitSync option. Set FrontendPublicUrl or enter it at deployment. For development use a separate install root, storage path, database and ports.
 
-Edit the single flat `deploy.config.json` and `deploy.secrets.json`. Copy only one complete object from `deploy.config.example.json` (a copy/paste reference, not parseable JSON). The active `Environment` and all repository, branch, port, path and database values come from the active config. The secrets file supplies the database connection and signing keys directly. Never commit real credentials.
+Edit the single flat `deploy.config.json` and `deploy.secrets.json`. Copy only one complete object from `deploy.config.example.json` (a copy/paste reference, not parseable JSON). The active `Environment` and all repository, branch, port, path and database values come from the active config. The secrets file supplies database and SMTP credentials. The installer generates a JWT signing key on first installation and preserves the installed backend key on updates. Never commit real credentials.
 
 ```powershell
 .\deploy.ps1 -DryRun
@@ -24,12 +24,12 @@ Development defaults: frontend 3213, backend 8213, Caddy HTTP 9093, Caddy admin 
 
 ## Interactive installation
 
-Run `.\deploy.ps1` in elevated Windows PowerShell. The menu reads the active environment from the config. Select Install / Update, configuration, secrets, status, start, stop, restart, dry run, or open the active configuration. An optional `-Environment` argument is a compatibility assertion only; it must match the file. Use `-NonInteractive` for unattended deployment with completed settings. Missing keys may be generated and saved by interactive secrets setup. No alternate environment is loaded. The installer retains its automatic failure rollback; no database migration is performed.
+Run `.\deploy.ps1` in elevated Windows PowerShell. The menu reads the active environment from the config. Select Install / Update, configuration, secrets, status, start, stop, restart, dry run, or open the active configuration. An optional `-Environment` argument is a compatibility assertion only; it must match the file. Use `-NonInteractive` for unattended deployment with completed settings. JWT keys are generated automatically during installation, not entered in the secrets menu. No alternate environment is loaded. The installer retains its automatic failure rollback; no database migration is performed.
 
 ## Files to edit
 
 - `deploy.config.json`: one active, valid JSON object. Default template is production. For development, copy the development example instead and supply the appropriate values.
-- `deploy.secrets.json`: one active flat secrets object. Keep it private; use distinct signing keys for distinct installations. Existing development installations previously used derived keys; preserve their effective keys in the active secrets file if retaining sessions is required.
+- `deploy.secrets.json`: one active flat secrets object. Keep it private. JWT signing keys are stored in the installed backend .env and preserved verbatim on updates, including previously derived development keys. Back up this file securely. The retired patrol report queue key is no longer required by deployment. Older local secrets files can retain legacy fields; they are not required or prompted.
 - `deploy.config.example.json`: two commented copy/paste reference objects; deliberately not valid standalone JSON. Never parsed by the installer.
 - `deploy.secrets.example.json`: reference only.
 

@@ -113,7 +113,7 @@ function Initialize-DeploymentSecrets([string]$path, [string]$envName, [switch]$
     if (-not (Test-Path -LiteralPath $path)) { throw 'Missing deploy.secrets.json; copy the secrets example first' }
     $section = Get-Content $path -Raw | ConvertFrom-Json
     if ($section.PSObject.Properties['production'] -or $section.PSObject.Properties['development']) { throw 'Old nested secrets format detected. Copy your chosen credentials into the new flat deploy.secrets.json structure; original file has not been changed.' }
-    $valid = $section -and $section.db -and ([string]$section.JwtSecretKey).Length -ge 32 -and ([string]$section.ReportExportQueueKey).Length -ge 16 -and $section.JwtSecretKey -notmatch '^REPLACE_' -and $section.ReportExportQueueKey -notmatch '^REPLACE_' -and [int]$section.db.port -ge 1 -and [int]$section.db.port -le 65535
+    $valid = $section -and $section.db -and [int]$section.db.port -ge 1 -and [int]$section.db.port -le 65535
     if ($valid) { foreach ($key in @('host','user','password')) { if (-not $section.db.$key -or $section.db.$key -match '^REPLACE_') { $valid = $false } } }
     if ($valid -and -not $Edit) { return }
     if ($NoPrompt) { throw "Missing or incomplete $envName credentials in deploy.secrets.json; run with -ConfigureSecrets first" }
@@ -128,10 +128,6 @@ function Initialize-DeploymentSecrets([string]$path, [string]$envName, [switch]$
     $section.db.port = [int]$section.db.port
     if ($section.db.port -lt 1 -or $section.db.port -gt 65535) { throw 'Invalid database port' }
     $section.db | Add-Member -NotePropertyName password -NotePropertyValue (Read-Setting 'Database password' ([string]$section.db.password) -Secret -Required) -Force
-    foreach ($key in @('JwtSecretKey','ReportExportQueueKey')) {
-        $minimum = if ($key -eq 'JwtSecretKey') { 32 } else { 16 }
-        if (([string]$section.$key).Length -lt $minimum -or $section.$key -match '^REPLACE_') { $section | Add-Member -NotePropertyName $key -NotePropertyValue (New-SecretKey) -Force }
-    }
     foreach ($key in @('SmtpHost','SmtpPort','SmtpUser','SmtpPassword','EmailFrom')) {
         $old = [string]$section.$key
         if ($old -match '^REPLACE_') { $old = '' }
@@ -139,6 +135,7 @@ function Initialize-DeploymentSecrets([string]$path, [string]$envName, [switch]$
         if ($key -eq 'SmtpPort') { $v = [int]$v }
         $section | Add-Member -NotePropertyName $key -NotePropertyValue $v -Force
     }
+    # Retain a legacy JWT value in an existing local secrets file until deployment can migrate it.
     Save-LocalJson $path $section
     Write-Host 'Secrets saved locally (values hidden).' -ForegroundColor Green
 }
@@ -459,8 +456,6 @@ if ($config.FrontendPublicUrl -notmatch '^https?://[^/]+$' -or $config.FrontendP
 }
 
 $secrets = Get-Content $secretsPath -Raw | ConvertFrom-Json
-if ([string]$secrets.JwtSecretKey -match '^REPLACE_' -or ([string]$secrets.JwtSecretKey).Length -lt 32) { throw 'Set a unique JwtSecretKey of at least 32 characters' }
-if ([string]$secrets.ReportExportQueueKey -match '^REPLACE_' -or ([string]$secrets.ReportExportQueueKey).Length -lt 16) { throw 'Set a unique ReportExportQueueKey of at least 16 characters' }
 if (-not $secrets.db -or [string]$secrets.db.host -match '^REPLACE_|^$' -or [string]$config.DatabaseName -match '^REPLACE_|^$' -or [string]$secrets.db.user -match '^REPLACE_|^$' -or [string]$secrets.db.password -match '^REPLACE_|^$' -or [int]$secrets.db.port -lt 1) {
     throw 'Set db.host, db.port, db.user, and db.password in deploy.secrets.json and DatabaseName in the selected config'
 }
@@ -479,7 +474,26 @@ Assert-Exit 'Validate Caddy executable'
 Copy-Source $backendSource $backendStage
 Copy-Source $frontendSource $frontendStage
 
-# Use the signing keys from the active secrets file without environment-specific derivation.
+# Preserve the installed backend's effective JWT signing key on updates.
+# The generated key is persisted in backend\.env and included in normal backend backups.
+$jwtKey = $null
+$installedEnv = Join-Path $backend '.env'
+if (Test-Path -LiteralPath $installedEnv) {
+    $jwtLines = @(Get-Content -LiteralPath $installedEnv | Where-Object { $_ -match '^\s*JWT_SECRET_KEY\s*=' })
+    if ($jwtLines.Count -ne 1) { throw 'Cannot safely preserve JWT key: existing backend .env must contain exactly one JWT_SECRET_KEY. Inspect it locally before updating.' }
+    $rawKey = ($jwtLines[0] -replace '^\s*JWT_SECRET_KEY\s*=\s*','').Trim()
+    # Preserve the existing dotenv assignment verbatim, including quoting/escaping.
+    if (-not $rawKey -or $rawKey -in @('""',"''") -or $rawKey -match 'REPLACE_|change_this_secret_key') { throw 'Existing JWT key is empty or a placeholder; repair the existing backend .env before updating.' }
+    $jwtLine = $jwtLines[0]
+} else {
+    if (Test-Path -LiteralPath $backend) { throw 'Existing backend has no .env; restore its JWT key from backup before updating.' }
+    # Compatibility for users migrating an older local secrets file on first install.
+    $legacy = [string]$secrets.JwtSecretKey
+    if ($legacy.Length -ge 32 -and $legacy -notmatch '^REPLACE_') { $jwtKey = $legacy }
+    else { $jwtKey = New-SecretKey }
+    $jwtLine = Dotenv-Line 'JWT_SECRET_KEY' $jwtKey
+}
+
 $envLines = @(
     "APP_ENV=$environmentName",
     'APP_HOST=127.0.0.1',
@@ -493,14 +507,13 @@ $envLines = @(
     (Dotenv-Line 'DB_PASSWORD' ([string]$secrets.db.password)),
     (Dotenv-Line 'FRONTEND_ORIGIN' ([string]$config.FrontendPublicUrl)),
     (Dotenv-Line 'FRONTEND_URL' ([string]$config.FrontendPublicUrl)),
-    (Dotenv-Line 'JWT_SECRET_KEY' ([string]$secrets.JwtSecretKey)),
+    $jwtLine,
     (Dotenv-Line 'SMTP_HOST' ([string]$secrets.SmtpHost)),
     "SMTP_PORT=$([int]$secrets.SmtpPort)",
     (Dotenv-Line 'SMTP_USER' ([string]$secrets.SmtpUser)),
     (Dotenv-Line 'SMTP_PASS' ([string]$secrets.SmtpPassword)),
     (Dotenv-Line 'EMAIL_FROM' ([string]$secrets.EmailFrom)),
-    (Dotenv-Line 'REPORT_EXPORT_ROOT' (Join-Path $installRoot 'exports')),
-    (Dotenv-Line 'REPORT_EXPORT_QUEUE_KEY' ([string]$secrets.ReportExportQueueKey))
+    (Dotenv-Line 'REPORT_EXPORT_ROOT' (Join-Path $installRoot 'exports'))
 )
 Write-Utf8 (Join-Path $backendStage '.env') ($envLines -join "`n")
 Write-Utf8 (Join-Path $frontendStage '.env.production') "VITE_API_BASE_URL=same-origin`n"
