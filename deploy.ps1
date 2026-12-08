@@ -523,7 +523,9 @@ function Invoke-ManualRollback($cfg) {
     Write-Host " State file: $statePath"
     $snapshot = [IO.Path]::GetFullPath([string]$state.current.backupPath)
     if ((Split-Path $snapshot -Parent) -ne $root -or (Split-Path $snapshot -Leaf) -notmatch '^backup-[0-9-]+$') { throw 'Invalid backup path in deployment history.' }
-    $items = @('backend','frontend','Caddyfile','deploy.ps1','runtime.config.json')
+    $allowedItems = @('backend','frontend','Caddyfile','deploy.ps1','runtime.config.json')
+    $items = if ($state.current.PSObject.Properties['backupItems']) { @($state.current.backupItems) } else { $allowedItems }
+    if (-not $items.Count -or @($items | Where-Object { $_ -notin $allowedItems }).Count -or @($items | Select-Object -Unique).Count -ne $items.Count) { throw 'Invalid rollback manifest' }
     foreach ($item in $items) {
         foreach ($base in @($root,$snapshot)) {
             $p = Join-Path $base $item
@@ -532,21 +534,21 @@ function Invoke-ManualRollback($cfg) {
         }
     }
     foreach ($base in @($root,$snapshot)) {
-        foreach ($item in @('backend','frontend')) {
+        foreach ($item in @($items | Where-Object { $_ -in @('backend','frontend') })) {
             $p = Join-Path $base $item
             if (@(Get-ChildItem -LiteralPath $p -Recurse -Force -Attributes ReparsePoint -ErrorAction Stop).Count) { throw "Rollback refused: unexpected links inside $p" }
         }
     }
-    $oldRuntime = Get-Content -LiteralPath (Join-Path $snapshot 'runtime.config.json') -Raw | ConvertFrom-Json
+    $oldRuntime = if ($items -contains 'runtime.config.json') { Get-Content -LiteralPath (Join-Path $snapshot 'runtime.config.json') -Raw | ConvertFrom-Json } else { Get-Content -LiteralPath (Join-Path $root 'runtime.config.json') -Raw | ConvertFrom-Json }
     $liveRuntime = Get-Content -LiteralPath (Join-Path $root 'runtime.config.json') -Raw | ConvertFrom-Json
     foreach ($key in @('FrontendPort','BackendPort','FrontendOrigin','NodeExe','MediaStoragePath')) {
         if ([string]$oldRuntime.$key -ne [string]$liveRuntime.$key) { throw "Rollback across runtime configuration changes is not supported: $key" }
     }
-    $oldCaddy = Get-Content -LiteralPath (Join-Path $snapshot 'Caddyfile') -Raw
+    $oldCaddy = if ($items -contains 'Caddyfile') { Get-Content -LiteralPath (Join-Path $snapshot 'Caddyfile') -Raw } else { Get-Content -LiteralPath (Join-Path $root 'Caddyfile') -Raw }
     $liveCaddy = Get-Content -LiteralPath (Join-Path $root 'Caddyfile') -Raw
     if ($oldCaddy -ne $liveCaddy) { throw 'Rollback across Caddy routing changes requires manual review.' }
     $liveEnv = Join-Path $root 'backend\.env'
-    $backupEnv = Join-Path $snapshot 'backend\.env'
+    $backupEnv = if ($items -contains 'backend') { Join-Path $snapshot 'backend\.env' } else { $liveEnv }
     if (-not (Test-Path -LiteralPath $liveEnv) -or -not (Test-Path -LiteralPath $backupEnv)) { throw 'Required backend environment file missing.' }
     if ((Get-FileHash -LiteralPath $liveEnv).Hash -ne (Get-FileHash -LiteralPath $backupEnv).Hash) { throw 'Backend environment differs from backup; rollback stopped to preserve current database, SMTP and JWT settings.' }
     $prefix = if ($cfg.Environment -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
@@ -584,9 +586,10 @@ function Invoke-ManualRollback($cfg) {
             if (-not $healthy) { throw "Rollback health check failed: $url" }
             Write-Success "$(Get-HealthEndpointName $url $cfg) : HTTP 200 ($url)"
         }
-        $record = [pscustomobject]@{ versionName="v$($versions.Count+1)"; deployedAt=(Get-Date).ToString('o'); backendCommit=$previous.backendCommit; frontendCommit=$previous.frontendCommit; backupPath=$rescue; environment=$cfg.Environment; restoredFrom=$previous.versionName }
-        Save-LocalJson $statePath ([pscustomobject]@{ current=$record; versions=@($versions + $record) })
-        Write-Success "Rollback completed: $($record.versionName) restored $($previous.versionName)"
+        $record = [pscustomobject]@{ versionName=$previous.versionName; deployedAt=$previous.deployedAt; backendCommit=$previous.backendCommit; frontendCommit=$previous.frontendCommit; backupPath=$rescue; backupItems=@($items); environment=$cfg.Environment }
+        $reordered = @($versions | Select-Object -First ($versions.Count-2)) + @($state.current,$record)
+        Save-LocalJson $statePath ([pscustomobject]@{ current=$record; versions=$reordered })
+        Write-Success "Rollback complete. Current: $($record.versionName)"
     } catch {
         Write-DeployLog 'ERROR' 'Rollback failed; attempting to restore the pre-rollback deployment.'
         foreach ($name in $names) { Set-AttendanceServiceState $name 'stop' }
@@ -609,8 +612,9 @@ function Set-AttendanceServiceState([string]$name,[string]$action) {
     if (-not $svc) { Write-Host "    Skipping $name (not installed)" -ForegroundColor Gray; Write-DeployLog 'WARN' "$name not installed"; return }
     $target = if ($action -eq 'start') { 'Running' } else { 'Stopped' }
     if ([string]$svc.Status -eq $target) { Write-Success "$name already $target"; return }
-    if ($action -eq 'start') { Start-Service -Name $name -ErrorAction Stop }
-    else { Stop-Service -Name $name -ErrorAction Stop }
+    Write-Host "    $action $name ..." -ForegroundColor Yellow
+    if ($action -eq 'start') { if ($svc.Status -ne 'StartPending') { $svc.Start() } }
+    else { if ($svc.Status -ne 'StopPending') { $svc.Stop() } }
     $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]$target,[TimeSpan]::FromSeconds(45))
     $svc.Refresh()
     Write-Success "$name : $($svc.Status)"
@@ -953,25 +957,29 @@ function Write-Utf8([string]$path, [string]$value) {
     [IO.File]::WriteAllText($path, $value, (New-Object System.Text.UTF8Encoding($false)))
 }
 function Sync-Repository([string]$url, [string]$branch, [string]$destination) {
+    if ($DryRun) { Write-Host "Would synchronize $destination from $url ($branch)"; return }
     if (Test-Path $destination) {
         if (-not (Test-Path (Join-Path $destination '.git'))) { throw "Existing source is not a Git checkout: $destination" }
         $currentUrl = (& git -C $destination remote get-url origin).Trim()
-        Assert-Exit "Read Git remote at $destination"
-        if ($currentUrl -ne $url) { throw "Git remote mismatch at $destination (expected $url)" }
-        if ($DryRun) { Write-Host "Would fetch and fast-forward $destination from $url ($branch)"; return }
+        Assert-Exit "Read Git remote"
+        if ($currentUrl -ne $url) { throw "Git remote mismatch at $destination" }
         $dirty = & git -C $destination status --porcelain
-        Assert-Exit "Check Git status at $destination"
-        if ($dirty) { throw "Uncommitted changes in $destination; commit or use a clean checkout before deployment" }
-        $currentBranch = (& git -C $destination branch --show-current).Trim()
-        Assert-Exit "Read Git branch at $destination"
-        if ($currentBranch -ne $branch) { throw "Expected branch $branch at $destination, found $currentBranch" }
-        Invoke-LoggedCommand -File 'git' -Arguments @('-C',$destination,'fetch','origin',$branch) -Label 'Fetch source repository' -Component 'git'
-        Invoke-LoggedCommand -File 'git' -Arguments @('-C',$destination,'merge','--ff-only',"origin/$branch") -Label 'Fast-forward source repository' -Component 'git'
+        Assert-Exit "Check Git status"
+        if ($dirty) { throw "Uncommitted changes in $destination; deployment stopped" }
     } else {
-        if ($DryRun) { Write-Host "Would clone $url ($branch) into $destination"; return }
         New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force | Out-Null
-        Invoke-LoggedCommand -File 'git' -Arguments @('clone','--branch',$branch,'--single-branch',$url,$destination) -Label 'Clone source repository' -Component 'git'
+        Invoke-LoggedCommand -File 'git' -Arguments @('clone','--no-checkout','--branch',$branch,'--single-branch',$url,$destination) -Label "Clone source ($branch)" -Component 'git'
+        # A no-checkout clone has an empty index; populate it before dirty checks on later runs.
     }
+    $ref = "refs/remotes/origin/$branch"
+    Invoke-LoggedCommand -File 'git' -Arguments @('-C',$destination,'fetch','--no-tags','origin',("+refs/heads/{0}:{1}" -f $branch,$ref)) -Label "Fetch source ($branch)" -Component 'git'
+    $candidate = (& git -C $destination rev-parse --verify "$ref^{commit}").Trim()
+    Assert-Exit "Resolve candidate $branch"
+    # Managed source checkout only. Installed applications are never reset here.
+    Invoke-LoggedCommand -File 'git' -Arguments @('-C',$destination,'checkout','--detach',$candidate) -Label "Select candidate $branch ($candidate)" -Component 'git'
+    $actual = (& git -C $destination rev-parse HEAD).Trim()
+    Assert-Exit 'Read selected revision'
+    if ($actual -ne $candidate) { throw "Candidate checkout mismatch: $branch" }
 }
 function Ensure-Service([string]$name, [string]$script, [string]$arguments) {
     if (Get-Service -Name $name -ErrorAction SilentlyContinue) { Write-Success "Service registration retained: $name"; return }
@@ -1089,12 +1097,12 @@ $secrets = Get-Content $secretsPath -Raw | ConvertFrom-Json
 if (-not $secrets.db -or [string]$secrets.db.host -match '^REPLACE_|^$' -or [string]$secrets.db.name -match '^REPLACE_|^$' -or [string]$secrets.db.user -match '^REPLACE_|^$' -or [string]$secrets.db.password -match '^REPLACE_|^$' -or [int]$secrets.db.port -lt 1 -or [int]$secrets.db.port -gt 65535) {
     throw 'Set db.host, db.port, db.name, db.user, and db.password in deploy.secrets.json'
 }
-Write-Step 'Synchronizing backend repository'
+Write-Step "Synchronizing backend repository [$($config.BackendBranch)]"
 Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource
 $backendCommit = (& git -C $backendSource rev-parse HEAD).Trim()
 Assert-Exit 'Read backend revision'
 Write-Success "Backend commit: $backendCommit"
-Write-Step 'Synchronizing frontend repository'
+Write-Step "Synchronizing frontend repository [$($config.FrontendBranch)]"
 Sync-Repository ([string]$config.FrontendRepo) ([string]$config.FrontendBranch) $frontendSource
 $frontendCommit = (& git -C $frontendSource rev-parse HEAD).Trim()
 Assert-Exit 'Read frontend revision'
@@ -1180,9 +1188,7 @@ if (-not $caddyValid) {
     } finally { $ProgressPreference = $oldProgress }
 }
 Invoke-LoggedCommand -File $caddyExe -Arguments @('version') -Label 'Validate Caddy executable' -Component 'caddy'
-Write-Step 'Staging application files'
-Copy-Source $backendSource $backendStage
-Copy-Source $frontendSource $frontendStage
+New-Item -ItemType Directory -Path $backendStage,$frontendStage -Force | Out-Null
 
 # Preserve the installed backend's effective JWT signing key on updates.
 # The generated key is persisted in backend\.env and included in normal backend backups.
@@ -1235,9 +1241,24 @@ $envLines = @(
     (Dotenv-Line 'MEDIA_STORAGE_PATH' $mediaStorage),
     (Dotenv-Line 'REPORT_EXPORT_ROOT' (Join-Path $installRoot 'exports'))
 )
-Write-Utf8 (Join-Path $backendStage '.env') ($envLines -join "`n")
-Write-Utf8 (Join-Path $frontendStage '.env.production') "VITE_API_BASE_URL=same-origin`n"
+$statePath = Join-Path $installRoot 'deployment-state.json'
+$priorState = $null
+if (Test-Path -LiteralPath $statePath) {
+    $priorState = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+    if (-not $priorState.current -or -not @($priorState.versions).Count) { throw 'Invalid deployment history' }
+}
+$desiredEnv = $envLines -join [char]10
+$desiredFrontendEnv = "VITE_API_BASE_URL=same-origin" + [char]10
+$backendChanged = (-not $priorState -or $priorState.current.backendCommit -ne $backendCommit -or -not (Test-Path -LiteralPath (Join-Path $backend '.venv\Scripts\python.exe')) -or -not (Test-Path -LiteralPath $installedEnv) -or (Get-Content -LiteralPath $installedEnv -Raw) -cne $desiredEnv)
+$frontEnv = Join-Path $frontend '.env.production'
+$frontendChanged = (-not $priorState -or $priorState.current.frontendCommit -ne $frontendCommit -or -not (Test-Path -LiteralPath (Join-Path $frontend 'dist\index.html')) -or -not (Test-Path -LiteralPath (Join-Path $frontend 'serve-frontend.cjs')) -or -not (Test-Path -LiteralPath $frontEnv) -or (Get-Content -LiteralPath $frontEnv -Raw) -cne $desiredFrontendEnv)
+Write-Step 'Checking component changes'
+if ($backendChanged) { Write-Host '    Backend: update required' -ForegroundColor Yellow; Copy-Source $backendSource $backendStage; Write-Utf8 (Join-Path $backendStage '.env') $desiredEnv }
+else { Write-Success "Backend already current: $backendCommit" }
+if ($frontendChanged) { Write-Host '    Frontend: update required' -ForegroundColor Yellow; Copy-Source $frontendSource $frontendStage; Write-Utf8 (Join-Path $frontendStage '.env.production') $desiredFrontendEnv }
+else { Write-Success "Frontend already current: $frontendCommit" }
 
+if ($backendChanged) {
 Write-Step 'Backend: creating Python environment and installing dependencies'
 Push-Location $backendStage
 try {
@@ -1247,6 +1268,8 @@ try {
     Invoke-LoggedCommand -File (Join-Path $backendStage '.venv\Scripts\python.exe') -Arguments @('-c',"from sqlalchemy import text; from app.core.database import engine; connection=engine.connect(); print(connection.execute(text('SELECT 1')).scalar()); connection.close()") -Label 'Connect to MySQL service' -Component 'backend' -Sensitive
 } finally { Pop-Location }
 Write-Success 'Backend configuration and MySQL connection verified'
+}
+if ($frontendChanged) {
 Write-Step 'Frontend: installing npm dependencies and building'
 Push-Location $frontendStage
 try {
@@ -1285,6 +1308,7 @@ http.createServer((req,res) => {
 }).listen(port,'127.0.0.1',()=>console.log('ESS frontend listening on '+port));
 '@
 Assert-Path (Join-Path $frontendStage 'dist\index.html') 'Frontend build'
+}
 
 $newCaddy = @"
 {
@@ -1310,13 +1334,49 @@ $candidateCaddy = Join-Path $staging 'Caddyfile'
 Write-Utf8 $candidateCaddy $newCaddy
 Invoke-LoggedCommand -File $caddyExe -Arguments @('validate','--config',$candidateCaddy,'--adapter','caddyfile') -Label 'Validate Caddy configuration' -Component 'caddy'
 
-$services = @([string]$caddyService, [string]$frontendService, [string]$workerService, [string]$backendService)
-$runnerNames = @('deploy.ps1','runtime.config.json')
+$installedScript = Join-Path $installRoot 'deploy.ps1'
+$runtimeConfig = [ordered]@{ FrontendPort = [int]$config.FrontendPort; BackendPort = [int]$config.BackendPort; NodeExe = $nodeExe; FrontendOrigin = $frontendOrigin; MediaStoragePath = $mediaStorage }
+$runtimePath = Join-Path $installRoot 'runtime.config.json'
+$runnerChanged = (-not (Test-Path -LiteralPath $installedScript) -or (Get-FileHash -LiteralPath $installedScript).Hash -ne (Get-FileHash -LiteralPath $PSCommandPath).Hash)
+$runtimeChanged = $true
+if (Test-Path -LiteralPath $runtimePath) {
+    $oldRuntime = Get-Content -LiteralPath $runtimePath -Raw | ConvertFrom-Json
+    $runtimeChanged = $false
+    foreach ($key in $runtimeConfig.Keys) { if ([string]$oldRuntime.$key -cne [string]$runtimeConfig[$key]) { $runtimeChanged=$true } }
+}
+$caddyChanged = (-not (Test-Path -LiteralPath $caddyfile) -or (Get-Content -LiteralPath $caddyfile -Raw) -cne $newCaddy)
+$allServices = @($caddyService,$frontendService,$backendService)
+$services = @()
+if ($runnerChanged -or $runtimeChanged) { $services = $allServices }
+else {
+    if ($caddyChanged -or -not (Get-Service -Name $caddyService -ErrorAction SilentlyContinue)) { $services += $caddyService }
+    if ($frontendChanged -or -not (Get-Service -Name $frontendService -ErrorAction SilentlyContinue)) { $services += $frontendService }
+    if ($backendChanged -or -not (Get-Service -Name $backendService -ErrorAction SilentlyContinue)) { $services += $backendService }
+}
+if (Get-Service -Name $workerService -ErrorAction SilentlyContinue) { $services += $workerService }
+$runnerNames = @()
+if ($runnerChanged) { $runnerNames += 'deploy.ps1' }
+if ($runtimeChanged) { $runnerNames += 'runtime.config.json' }
+$changedItems = @($runnerNames)
+if ($backendChanged) { $changedItems += 'backend' }
+if ($frontendChanged) { $changedItems += 'frontend' }
+if ($caddyChanged) { $changedItems += 'Caddyfile' }
+$healthUrls = @("http://127.0.0.1:$($config.BackendPort)/health","http://127.0.0.1:$($config.FrontendPort)/","http://127.0.0.1:$($config.CaddyPort)$($config.ApiPrefix)/health","http://127.0.0.1:$($config.CaddyPort)/","http://127.0.0.1:$($config.CaddyAdminPort)/config/")
+if (-not $changedItems.Count -and -not $services.Count) {
+    foreach ($name in @($backendService,$frontendService,$caddyService)) { Set-AttendanceServiceState $name 'start' }
+    foreach ($url in $healthUrls) { Wait-Health $url }
+    Write-Success "Everything is already current: $($priorState.current.versionName). No new deployment version created."
+    Write-DeployLog 'END' 'No component or configuration changes.'
+    Remove-Item -LiteralPath $staging,$backup -Recurse -Force -ErrorAction Stop
+    return
+}
+Write-Host " Components/files changing: $($changedItems -join ', ')"
+Write-Host " Services affected: $($services -join ', ')"
 $runningBefore = @($services | Where-Object { (Get-Service -Name $_ -ErrorAction SilentlyContinue).Status -eq 'Running' })
 $createdServices = @()
 $swapStarted = $false
 try {
-    if (Test-Path $caddyfile) { $oldCaddyfile = Get-Content $caddyfile -Raw; Copy-Item -LiteralPath $caddyfile -Destination (Join-Path $backup 'Caddyfile') }
+    if ($caddyChanged -and (Test-Path $caddyfile)) { $oldCaddyfile = Get-Content $caddyfile -Raw; Copy-Item -LiteralPath $caddyfile -Destination (Join-Path $backup 'Caddyfile') }
     foreach ($runner in $runnerNames) {
         $runnerPath = Join-Path $installRoot $runner
         if (Test-Path $runnerPath) { Copy-Item $runnerPath (Join-Path $backup $runner) }
@@ -1324,8 +1384,7 @@ try {
     Write-Step 'Stopping services and activating candidate (automatic rollback enabled)'
     $swapStarted = $true
     foreach ($name in $services) {
-        $service = Get-Service -Name $name -ErrorAction SilentlyContinue
-        if ($service -and $service.Status -ne 'Stopped') { Stop-Service -Name $name -Force -ErrorAction Stop }
+        Set-AttendanceServiceState $name 'stop'
     }
     $legacyUploads = Join-Path $backend 'uploads'
     if ((Test-Path $legacyUploads) -and @(Get-ChildItem -LiteralPath $legacyUploads -Force).Count -gt 0) { throw 'Legacy backend/uploads contains files; reconcile them into persistent storage before deployment' }
@@ -1338,10 +1397,13 @@ try {
         if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe -Force -ErrorAction Stop }
     }
     Write-Success "Physical image storage writable: $mediaStorage"
+    if ($frontendChanged) {
+        if (Test-Path $frontend) { Move-Item $frontend (Join-Path $backup 'frontend') }
+        Move-Item $frontendStage $frontend; $frontendMoved = $true
+    }
+    if ($backendChanged) {
     if (Test-Path $backend) { Move-Item $backend (Join-Path $backup 'backend') }
     Move-Item $backendStage $backend; $backendMoved = $true
-    if (Test-Path $frontend) { Move-Item $frontend (Join-Path $backup 'frontend') }
-    Move-Item $frontendStage $frontend; $frontendMoved = $true
     Write-Step 'Preparing final backend environment'
     Remove-Item (Join-Path $backend '.venv') -Recurse -Force
     Push-Location $backend
@@ -1349,26 +1411,21 @@ try {
         Invoke-LoggedCommand -File $pythonExe -Arguments @('-m','venv','.venv') -Label 'Create final Python environment' -Component 'backend'
         Invoke-LoggedCommand -File (Join-Path $backend '.venv\Scripts\python.exe') -Arguments @('-m','pip','install','--disable-pip-version-check','--progress-bar','off','-r','requirements.txt') -Label 'Install final backend dependencies' -Component 'backend'
     } finally { Pop-Location }
-    Write-Utf8 $caddyfile $newCaddy
-    # Install a stable copy of this one script; no source checkout is required at service startup.
-    $installedScript = Join-Path $installRoot 'deploy.ps1'
-    if ([IO.Path]::GetFullPath($PSCommandPath) -eq [IO.Path]::GetFullPath($installedScript)) { throw 'Run deployment from the source deployment directory, not the installed service script' }
-    Copy-Item -LiteralPath $PSCommandPath -Destination $installedScript -Force
-    $runtimeConfig = @{ FrontendPort = [int]$config.FrontendPort; BackendPort = [int]$config.BackendPort; NodeExe = $nodeExe; FrontendOrigin = $frontendOrigin; MediaStoragePath = $mediaStorage }
-    Write-Utf8 (Join-Path $installRoot 'runtime.config.json') ($runtimeConfig | ConvertTo-Json)
+    }
+    if ($caddyChanged) { Write-Utf8 $caddyfile $newCaddy }
+    if ($runnerChanged) { Copy-Item -LiteralPath $PSCommandPath -Destination $installedScript -Force }
+    if ($runtimeChanged) { Write-Utf8 $runtimePath ($runtimeConfig | ConvertTo-Json) }
     Write-Step 'Registering Windows services'
     Ensure-Service $frontendService $installedScript '-Mode Frontend'
     Ensure-Service $backendService $installedScript '-Mode Backend'
     Ensure-Service $caddyService $installedScript '-Mode Caddy'
     Write-Step 'Starting backend, frontend and Caddy'
-    Start-Service -Name $backendService
-    Wait-Health "http://127.0.0.1:$($config.BackendPort)/health"
-    Start-Service -Name $frontendService
-    Wait-Health "http://127.0.0.1:$($config.FrontendPort)/"
-    Start-Service -Name $caddyService
-    Wait-Health "http://127.0.0.1:$($config.CaddyPort)$($config.ApiPrefix)/health"
-    Wait-Health "http://127.0.0.1:$($config.CaddyPort)/"
-    Wait-Health "http://127.0.0.1:$($config.CaddyAdminPort)/config/"
+    Set-AttendanceServiceState $backendService 'start'
+    Wait-Health $healthUrls[0]
+    Set-AttendanceServiceState $frontendService 'start'
+    Wait-Health $healthUrls[1]
+    Set-AttendanceServiceState $caddyService 'start'
+    foreach ($url in $healthUrls[2..4]) { Wait-Health $url }
     # Retire the obsolete worker only after the replacement deployment is healthy.
     # Keep its files, database and exports. Before this point rollback can restore the prior service.
     if (Get-Service -Name $workerService -ErrorAction SilentlyContinue) {
@@ -1378,16 +1435,15 @@ try {
             else { Write-Host "Retired worker unregistered: $workerService" -ForegroundColor Green }
         } catch { Write-Warning "Could not unregister retired worker: $workerService" }
     }
-    # Record only healthy deployments. History is informational; no manual restore is implied.
-    try {
-        $statePath = Join-Path $installRoot 'deployment-state.json'
+    # Only promote changed, fully healthy deployments. State write is transactional.
+    if ($changedItems.Count) {
         $history = @()
-        if (Test-Path -LiteralPath $statePath) { $history = @((Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json).versions) }
+        if ($priorState) { $history = @($priorState.versions) }
         $version = "v$($history.Count + 1)"
-        $record = [pscustomobject]@{ versionName=$version; deployedAt=(Get-Date).ToString('o'); backendCommit=$backendCommit; frontendCommit=$frontendCommit; backupPath=$backup; environment=$Environment }
+        $record = [pscustomobject]@{ versionName=$version; deployedAt=(Get-Date).ToString('o'); backendCommit=$backendCommit; frontendCommit=$frontendCommit; backupPath=$backup; backupItems=@($changedItems); environment=$Environment }
         Save-LocalJson $statePath ([pscustomobject]@{ current=$record; versions=@($history + $record) })
-        Write-Success "Deployment version: $version"
-    } catch { Write-Warning "Deployment healthy but version record could not be saved: $_" }
+        Write-Success "Deployment promoted: $version"
+    } else { Write-Success "Services repaired; deployment remains $($priorState.current.versionName)" }
     Write-Success "Deployment healthy at $frontendOrigin"
     Write-Host "Backup: $backup"
     Write-DeployLog 'END' 'Deployment completed successfully.'
@@ -1398,25 +1454,34 @@ try {
     if (-not $swapStarted) { throw $failure }
     Write-Step 'Restoring previous application and service state'
     foreach ($name in $services) {
-        $service = Get-Service -Name $name -ErrorAction SilentlyContinue
-        if ($service -and $service.Status -ne 'Stopped') { Stop-Service -Name $name -Force -ErrorAction SilentlyContinue }
+        Set-AttendanceServiceState $name 'stop'
     }
     if ($backendMoved) { Remove-Item $backend -Recurse -Force -ErrorAction SilentlyContinue }
     if ($frontendMoved) { Remove-Item $frontend -Recurse -Force -ErrorAction SilentlyContinue }
     if (Test-Path (Join-Path $backup 'backend')) { Move-Item (Join-Path $backup 'backend') $backend }
     if (Test-Path (Join-Path $backup 'frontend')) { Move-Item (Join-Path $backup 'frontend') $frontend }
-    if ($null -ne $oldCaddyfile) { Write-Utf8 $caddyfile $oldCaddyfile }
-    elseif (Test-Path $caddyfile) { Remove-Item $caddyfile -Force }
+    if ($caddyChanged) {
+        if ($null -ne $oldCaddyfile) { Write-Utf8 $caddyfile $oldCaddyfile }
+        elseif (Test-Path $caddyfile) { Remove-Item $caddyfile -Force }
+    }
     foreach ($runner in $runnerNames) {
         $saved = Join-Path $backup $runner
         $target = Join-Path $installRoot $runner
         if (Test-Path $saved) { Copy-Item $saved $target -Force }
         elseif (Test-Path $target) { Remove-Item $target -Force }
     }
-    foreach ($name in $createdServices) { & sc.exe delete $name | Out-Null }
-    foreach ($name in @($backendService,$workerService,$frontendService,$caddyService)) {
-        if ($runningBefore -contains $name) { Start-Service -Name $name -ErrorAction SilentlyContinue }
+    foreach ($name in $createdServices) {
+        Invoke-LoggedCommand -File 'servy-cli' -Arguments @('uninstall',"--name=$name",'--quiet') -Label "Remove failed candidate service $name"
     }
+    foreach ($name in @($backendService,$workerService,$frontendService,$caddyService)) {
+        if ($runningBefore -contains $name) { Set-AttendanceServiceState $name 'start' }
+    }
+    if ($priorState) {
+        if (@(@($backendService,$frontendService,$caddyService) | Where-Object { (Get-Service -Name $_ -ErrorAction SilentlyContinue).Status -ne 'Running' }).Count -eq 0) {
+            foreach ($url in $healthUrls) { Wait-Health $url }
+            Write-Success "Automatic rollback verified. Deployment remains $($priorState.current.versionName)."
+        } else { Write-Warning "Previous files restored; prior service state was not fully running. Health not confirmed." }
+    } else { Write-Warning 'First installation failed; no prior successful version exists.' }
     throw $failure
 } finally {
     if (Test-Path $staging) { Remove-Item $staging -Recurse -Force -ErrorAction SilentlyContinue }
