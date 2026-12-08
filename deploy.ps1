@@ -701,14 +701,81 @@ Assert-Path (Join-Path $backendSource 'requirements.txt') 'Python requirements'
 Assert-Path (Join-Path $frontendSource 'package-lock.json') 'npm lockfile'
 
 New-Item -ItemType Directory -Path $installRoot, (Join-Path $installRoot 'caddy'), (Join-Path $installRoot 'exports'), $staging, $backup -Force | Out-Null
-if (-not (Test-Path $caddyExe)) {
+Write-Step 'Checking existing Caddy executable'
+$caddyValid = $false
+if (Test-Path -LiteralPath $caddyExe) {
+    try {
+        $caddyVersion = & $caddyExe version
+        $caddyValid = ($LASTEXITCODE -eq 0 -and [bool]$caddyVersion)
+        if ($caddyValid) { Write-Success "Existing Caddy: $caddyVersion" }
+    } catch { $caddyValid = $false }
+}
+if (-not $caddyValid) {
     if (-not [Environment]::Is64BitOperatingSystem) { throw 'Automatic Caddy download requires 64-bit Windows' }
-    Write-Step 'Downloading Caddy for Windows'
+    $arch = switch ((Get-CimInstance Win32_Processor | Select-Object -First 1).Architecture) {
+        9 { 'amd64' }
+        12 { 'arm64' }
+        default { throw 'Unsupported Windows CPU architecture for automatic Caddy installation' }
+    }
+    if (Test-Path -LiteralPath $caddyExe) { Write-Warning 'Existing Caddy executable is invalid; a verified replacement will be downloaded.' }
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $oldProgress = $ProgressPreference
-    Start-Spinner 'Downloading Caddy...'
-    try { $ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -Uri 'https://caddyserver.com/api/download?os=windows&arch=amd64' -OutFile $caddyExe -UseBasicParsing }
-    finally { Stop-Spinner; $ProgressPreference = $oldProgress }
-    Write-Success 'Caddy downloaded'
+    $ProgressPreference = 'SilentlyContinue'
+    try {
+        Write-Step 'Resolving official Caddy release'
+        $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/caddyserver/caddy/releases/latest' -UseBasicParsing -TimeoutSec 30
+        $version = ([string]$release.tag_name).TrimStart('v')
+        if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Unable to resolve stable Caddy release' }
+        $archive = ('caddy_{0}_windows_{1}.zip' -f $version,$arch)
+        $releaseUrl = "https://github.com/caddyserver/caddy/releases/download/v$version"
+        $checksumsUrl = "$releaseUrl/" + ('caddy_{0}_checksums.txt' -f $version)
+        $downloaded = $false
+        for ($attempt=1; $attempt -le 3; $attempt++) {
+            $temp = Join-Path (Split-Path $caddyExe -Parent) ("download-" + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $temp -ErrorAction Stop | Out-Null
+            try {
+                Write-Step "Downloading Caddy v$version ($arch), attempt $attempt/3"
+                $zip = Join-Path $temp $archive
+                $checksums = Join-Path $temp 'checksums.txt'
+                Start-Spinner 'Downloading verified Caddy release...'
+                try {
+                    Invoke-WebRequest -Uri $checksumsUrl -OutFile $checksums -UseBasicParsing -TimeoutSec 60
+                    Invoke-WebRequest -Uri "$releaseUrl/$archive" -OutFile $zip -UseBasicParsing -TimeoutSec 300
+                } finally { Stop-Spinner }
+                $pattern = '(?m)^\s*([a-fA-F0-9]{128}|[a-fA-F0-9]{64})\s+\*?' + [regex]::Escape($archive) + '\s*$'
+                $match = [regex]::Match((Get-Content -LiteralPath $checksums -Raw),$pattern)
+                if (-not $match.Success) { throw 'Release checksum missing for Windows archive' }
+                $expected = $match.Groups[1].Value
+                $algorithm = if ($expected.Length -eq 128) { 'SHA512' } else { 'SHA256' }
+                if ((Get-FileHash -LiteralPath $zip -Algorithm $algorithm).Hash -ne $expected) { throw 'Caddy archive checksum mismatch' }
+                Write-Success "Caddy archive $algorithm verified"
+                $extract = Join-Path $temp 'extracted'
+                Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+                $candidate = Get-ChildItem -LiteralPath $extract -Filter 'caddy.exe' -File -Recurse | Select-Object -First 1
+                if (-not $candidate) { throw 'Caddy executable missing in official archive' }
+                $candidateVersion = & $candidate.FullName version
+                if ($LASTEXITCODE -ne 0 -or -not $candidateVersion) { throw 'Downloaded Caddy cannot execute' }
+                if (Test-Path -LiteralPath $caddyExe) {
+                    $invalidCopy = "$caddyExe.invalid-$([guid]::NewGuid().ToString('N'))"
+                    Move-Item -LiteralPath $caddyExe -Destination $invalidCopy -ErrorAction Stop
+                    try { Move-Item -LiteralPath $candidate.FullName -Destination $caddyExe -ErrorAction Stop }
+                    catch { Move-Item -LiteralPath $invalidCopy -Destination $caddyExe -ErrorAction Stop; throw }
+                } else { Move-Item -LiteralPath $candidate.FullName -Destination $caddyExe -ErrorAction Stop }
+                Write-Success "Caddy installed: $candidateVersion"
+                $downloaded = $true
+                break
+            } catch {
+                Write-Warning "Caddy download attempt $attempt failed: $($_.Exception.Message)"
+                Write-DeployLog 'ERROR' "Caddy download attempt $attempt failed: $($_.Exception.Message)"
+                if ($attempt -eq 3) { throw }
+                Start-Sleep -Seconds (2 * $attempt)
+            } finally {
+                Stop-Spinner
+                Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if (-not $downloaded) { throw 'Unable to install verified Caddy release' }
+    } finally { $ProgressPreference = $oldProgress }
 }
 & $caddyExe version
 Assert-Exit 'Validate Caddy executable'
