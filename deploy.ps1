@@ -665,36 +665,73 @@ function Assert-ServiceOwnership($cfg,$registered) {
         if ($state.current.environment -ne $cfg.Environment -or -not (Test-Path -LiteralPath $runner -PathType Leaf)) { throw "Missing deployment ownership evidence: $($svc.Name)" }
     }
 }
+function Remove-InstallTreeSafely([string]$path) {
+    # Never recurse through junctions or symbolic links (including uploads).
+    $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        if ($item.PSIsContainer) { [IO.Directory]::Delete($item.FullName,$false) }
+        else { [IO.File]::Delete($item.FullName) }
+        return
+    }
+    if ($item.PSIsContainer) {
+        foreach ($child in @(Get-ChildItem -LiteralPath $item.FullName -Force -ErrorAction Stop)) {
+            Remove-InstallTreeSafely $child.FullName
+        }
+        [IO.Directory]::Delete($item.FullName,$false)
+    } else {
+        Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
+    }
+}
 function Uninstall-Deployment($cfg) {
     Assert-ConfigIsolation $cfg
     $root = [IO.Path]::GetFullPath([string]$cfg.InstallRoot).TrimEnd('\')
     if ($root -notin @(Get-InstallRoots $cfg)) { throw 'Unrecognized installation root.' }
+    $media = [IO.Path]::GetFullPath([string]$cfg.MediaStoragePath).TrimEnd('\')
+    if ($media -eq $root -or $media.StartsWith($root + '\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Configured image storage is inside installation root. Move it outside the root and verify it before uninstalling.' }
+    $sourceManager = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\')
+    if ($sourceManager -eq $root -or $sourceManager.StartsWith($root + '\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Run uninstall from the external deployment repository, not the installed directory.' }
+    if (Test-Path -LiteralPath $root) {
+        $rootItem = Get-Item -LiteralPath $root -Force
+        if ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Installation root is a junction or symlink; inspect manually.' }
+        $parentItem = Get-Item -LiteralPath (Split-Path $root -Parent) -Force
+        if ($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Installation parent is a junction or symlink; inspect manually.' }
+        $runtimePath = Join-Path $root 'runtime.config.json'
+        if (Test-Path -LiteralPath $runtimePath) {
+            $runtime = Get-Content -LiteralPath $runtimePath -Raw | ConvertFrom-Json
+            if ($runtime.MediaStoragePath) {
+                $installedMedia = [IO.Path]::GetFullPath([string]$runtime.MediaStoragePath).TrimEnd('\')
+                if ($installedMedia -eq $root -or $installedMedia.StartsWith($root + '\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Installed image storage is inside installation root; uninstall refused.' }
+            }
+        }
+        $alias = Get-Item -LiteralPath (Join-Path $root 'uploads') -Force -ErrorAction SilentlyContinue
+        if ($alias -and -not ($alias.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            if (-not $alias.PSIsContainer -or @(Get-ChildItem -LiteralPath $alias.FullName -Force).Count) { throw 'Local uploads contains data; reconcile it with persistent image storage before uninstalling.' }
+        }
+        $legacy = Join-Path $root 'backend\uploads'
+        if (Test-Path -LiteralPath $legacy) {
+            $legacyItem = Get-Item -LiteralPath $legacy -Force
+            if (-not ($legacyItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and @(Get-ChildItem -LiteralPath $legacy -Force).Count) { throw 'Legacy backend uploads contains data; reconcile it before uninstalling.' }
+        }
+    }
     $prefix = if ($cfg.Environment -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
     $names = @("$prefix-caddy","$prefix-frontend","$prefix-report-worker","$prefix-backend")
-    $items = @('backend','frontend','caddy','source','Caddyfile','deploy.ps1','runtime.config.json','deployment-state.json')
-    $existing = @($items | Where-Object { Test-Path -LiteralPath (Join-Path $root $_) })
-    $media = [IO.Path]::GetFullPath([string]$cfg.MediaStoragePath).TrimEnd('\')
-    foreach ($item in $existing) {
-        $path = Join-Path $root $item
-        if ($media -eq $path -or $media.StartsWith($path + '\',[StringComparison]::OrdinalIgnoreCase)) { throw "Image storage overlaps uninstall target: $path" }
-        if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link at uninstall target: $path" }
-    }
     $registered = @(Get-CimInstance Win32_Service -ErrorAction Stop | Where-Object { $_.Name -in $names })
     Assert-ServiceOwnership $cfg $registered
     if ($registered.Count -and -not (Get-Command servy-cli -ErrorAction SilentlyContinue)) { throw 'Servy CLI is required to uninstall services.' }
-    if (-not $existing.Count -and -not $registered.Count) { Write-Host 'No deployment installed.'; return }
+    if (-not (Test-Path -LiteralPath $root) -and -not $registered.Count) { Write-Host 'No deployment installed.'; return }
     Write-Host '============================================' -ForegroundColor Cyan
     Write-Host ' Uninstall Complete Deployment' -ForegroundColor Cyan
     Write-Host '============================================' -ForegroundColor Cyan
-    Write-Host " Installation: $root"
-    Write-Host ' Windows services will be stopped and unregistered.'
-    Write-Host ' Application files will be moved to a local uninstall archive.'
-    Write-Host ' MySQL, images, uploads junction, exports, logs and older backups will be retained.'
+    Write-Host ' This will permanently remove:'
+    Write-Host '   - Frontend, backend and Caddy services and files'
+    Write-Host '   - Source repositories, logs, exports, backups and deployment history'
+    Write-Host "   - $root"
+    Write-Host ' Persistent attendance-image storage will be preserved:' -ForegroundColor Green
+    Write-Host "   $media" -ForegroundColor Green
+    Write-Host ' External MySQL and deployment repository credentials will not be deleted.'
     if ((Read-Host 'Type YES to uninstall the complete deployment') -cne 'YES') { Write-Host 'Uninstall cancelled.'; return }
     Initialize-DeployLog $cfg
-    foreach ($name in $names) {
-        Set-AttendanceServiceState $name 'stop'
-    }
+    foreach ($name in $names) { Set-AttendanceServiceState $name 'stop' }
     foreach ($name in $names) {
         if (Get-Service -Name $name -ErrorAction SilentlyContinue) {
             Invoke-LoggedCommand -File 'servy-cli' -Arguments @('uninstall',"--name=$name",'--quiet') -Label "Unregister $name"
@@ -706,14 +743,14 @@ function Uninstall-Deployment($cfg) {
             Write-Success "Unregistered $name"
         }
     }
-    $archive = Join-Path $root ("uninstalled-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
-    New-Item -ItemType Directory -Path $archive -ErrorAction Stop | Out-Null
-    foreach ($item in $existing) {
-        Move-Item -LiteralPath (Join-Path $root $item) -Destination (Join-Path $archive $item) -ErrorAction Stop
-        Write-Success "Archived $item"
-    }
-    Write-Success "Uninstalled. Application archive: $archive"
-    Write-DeployLog 'END' 'Uninstall completed; persistent data retained.'
+    # Disable the daily writer before deleting logs so it cannot recreate the tree.
+    Write-DeployLog 'END' 'Services removed; deleting installation tree.'
+    $script:deployLogDir = $null
+    $script:deployLog = $null
+    if (Test-Path -LiteralPath $root) { Remove-InstallTreeSafely $root }
+    if (Test-Path -LiteralPath $root) { throw "Installation directory still exists: $root" }
+    Write-Host '    [OK] Complete deployment uninstalled.' -ForegroundColor Green
+    Write-Host "    [OK] Persistent image storage preserved: $media" -ForegroundColor Green
 }
 function Show-CaddyNetworkConfig($cfg) {
     Write-Host '============================================' -ForegroundColor Cyan
