@@ -11,5 +11,6 @@
   "ApiPrefix": "/api",
   "FrontendPublicUrl": null,
   "MediaStoragePath": "C:\\ESS\\Ess_TA_DEV\\at_image",
-  "InstallRoot": "C:\\ESS\\Ess_TA_DEV"
+  "InstallRoot": "C:\\ESS\\Ess_TA_DEV",
+  "DatabaseName": "REPLACE_DEVELOPMENT_DB_NAME"
 }
