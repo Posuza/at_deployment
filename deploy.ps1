@@ -50,6 +50,17 @@ trap {
     Write-Host ("ERROR: " + $originalError.Exception.Message) -ForegroundColor Red
     exit 1
 }
+function Get-HealthEndpointName([string]$url, $cfg) {
+    $uri = [Uri]$url
+    if ($uri.Port -eq [int]$cfg.CaddyAdminPort) { return 'Caddy Admin API (local only)' }
+    if ($uri.Port -eq [int]$cfg.CaddyPort) {
+        if ($uri.AbsolutePath -eq '/') { return 'Caddy Proxy (user access)' }
+        return 'Caddy Proxy (backend API)'
+    }
+    if ($uri.Port -eq [int]$cfg.FrontendPort) { return 'Frontend (internal)' }
+    if ($uri.Port -eq [int]$cfg.BackendPort) { return 'Backend (internal)' }
+    return 'Endpoint'
+}
 function Initialize-DeployLog($cfg) {
     $dir = Join-Path $cfg.InstallRoot 'logs\deployment'
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -439,7 +450,7 @@ function Invoke-ManualRollback($cfg) {
                 }
             } finally { Stop-Spinner }
             if (-not $healthy) { throw "Rollback health check failed: $url" }
-            Write-Success "HTTP 200: $url"
+            Write-Success "$(Get-HealthEndpointName $url $cfg) : HTTP 200 ($url)"
         }
         $record = [pscustomobject]@{ versionName="v$($versions.Count+1)"; deployedAt=(Get-Date).ToString('o'); backendCommit=$previous.backendCommit; frontendCommit=$previous.frontendCommit; backupPath=$rescue; environment=$cfg.Environment; restoredFrom=$previous.versionName }
         Save-LocalJson $statePath ([pscustomobject]@{ current=$record; versions=@($versions + $record) })
@@ -505,8 +516,8 @@ function Show-CaddyNetworkConfig($cfg) {
     Write-Host '============================================' -ForegroundColor Cyan
     Write-Host ' Caddy Reverse Proxy Configuration' -ForegroundColor Cyan
     Write-Host '============================================' -ForegroundColor Cyan
-    Write-Host " Caddy proxy : $($cfg.CaddyPort)"
-    Write-Host " Caddy admin : $($cfg.CaddyAdminPort)"
+    Write-Host " Caddy Proxy (user access) : $($cfg.CaddyPort)"
+    Write-Host " Caddy Admin API (local only) : $($cfg.CaddyAdminPort)"
     Write-Host " $($cfg.ApiPrefix)/* -> 127.0.0.1:$($cfg.BackendPort)"
     Write-Host " /uploads/* -> 127.0.0.1:$($cfg.BackendPort)"
     Write-Host " /health    -> 127.0.0.1:$($cfg.BackendPort)"
@@ -741,13 +752,14 @@ function Initialize-MediaStorage {
     }
 }
 function Wait-Health([string]$url) {
-    Write-Step "Health check: $url"
+    $label = Get-HealthEndpointName $url $config
+    Write-Step "Health check: $label ($url)"
     Start-Spinner 'Waiting for health check...'
     try {
         for ($attempt = 0; $attempt -lt 20; $attempt++) {
             try {
                 $response = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 2
-                if ($response.StatusCode -eq 200) { Stop-Spinner; Write-Success "HTTP 200: $url"; return }
+                if ($response.StatusCode -eq 200) { Stop-Spinner; Write-Success "$label : HTTP 200"; return }
             } catch { }
             Start-Sleep -Seconds 1
         }
@@ -762,7 +774,9 @@ if ($Status) {
     Get-Service -Name @($frontendService,$backendService,$caddyService) -ErrorAction SilentlyContinue
     if (Get-Service -Name $workerService -ErrorAction SilentlyContinue) { Write-Warning "Legacy worker remains registered: $workerService (retired on successful deployment)" }
     foreach ($url in @("http://127.0.0.1:$($config.FrontendPort)/", "http://127.0.0.1:$($config.BackendPort)/health", "http://127.0.0.1:$($config.CaddyPort)/api/health", "http://127.0.0.1:$($config.CaddyPort)/", "http://127.0.0.1:$($config.CaddyAdminPort)/config/")) {
-        try { Write-Host "$url : $((Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 5).StatusCode)" } catch { Write-Warning "$url : unavailable" }
+        $label = Get-HealthEndpointName $url $config
+        try { Write-Host ("    {0,-30} {1} : HTTP {2}" -f $label,$url,(Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 5).StatusCode) -ForegroundColor Green }
+        catch { Write-Warning "$label ($url) : unavailable" }
     }
     return
 }
