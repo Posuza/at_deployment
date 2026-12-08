@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
-param([switch]$DryRun, [switch]$Status, [switch]$Configure, [switch]$ConfigureSecrets, [switch]$NonInteractive,
+param([switch]$DryRun, [switch]$Status, [switch]$Configure, [switch]$ConfigureSecrets, [switch]$NonInteractive, [switch]$DriveConfirmed,
     [ValidateSet('production','development')][string]$Environment,
     [ValidateSet('Deploy','Frontend','Backend','Caddy')][string]$Mode = 'Deploy')
 
@@ -267,7 +267,7 @@ function Show-DeploymentMenu([string]$initialEnvironment) {
         $choice = Read-Host 'Select option'
         try {
             switch ($choice) {
-                '1' { Invoke-MenuChild $chosen @() }
+                '1' { Invoke-MenuChild $chosen @('-DriveConfirmed') }
                 '10' { Show-Preflight $summary $chosen }
                 '2' { Invoke-MenuChild $chosen @('-Configure') }
                 '3' { Invoke-MenuChild $chosen @('-ConfigureSecrets') }
@@ -295,7 +295,9 @@ $explicitEnvironment = $PSBoundParameters.ContainsKey('Environment')
 if ($explicitEnvironment -and $Environment -ne $config.Environment) { throw 'Environment argument does not match deploy.config.json; edit the configuration first' }
 $Environment = [string]$config.Environment
 if (-not $explicitEnvironment -and -not ($DryRun -or $Status -or $Configure -or $ConfigureSecrets -or $NonInteractive)) {
-    Test-SystemPrerequisites
+    if (-not (Select-InstallDrive $config $Environment)) { Write-Host 'Cancelled.'; return }
+    Assert-ConfigIsolation $config
+    Save-DeploymentConfig $config
     Show-DeploymentMenu $Environment
     return
 }
@@ -308,7 +310,7 @@ if (-not ($DryRun -or $Status)) {
     Test-SystemPrerequisites
     Write-Host "STEP 2: Environment selected: $Environment" -ForegroundColor Cyan
     Write-Host 'STEP 3: Installation root' -ForegroundColor Cyan
-    if (-not $NonInteractive) { if (-not (Select-InstallDrive $config $Environment)) { Write-Host 'Cancelled.'; return } }
+    if (-not ($NonInteractive -or $DriveConfirmed)) { if (-not (Select-InstallDrive $config $Environment)) { Write-Host 'Cancelled.'; return } }
     Write-Host "Install path from configuration: $($config.InstallRoot)"
     Assert-ConfigIsolation $config
     Show-Preflight $config $Environment -RequireReady
