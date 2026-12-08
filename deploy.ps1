@@ -398,6 +398,70 @@ function Invoke-ManualRollback($cfg) {
         throw
     }
 }
+function Uninstall-Deployment($cfg) {
+    Assert-ConfigIsolation $cfg
+    $root = [IO.Path]::GetFullPath([string]$cfg.InstallRoot).TrimEnd('\')
+    if ($root -notin @(Get-InstallRoots $cfg)) { throw 'Unrecognized installation root.' }
+    $prefix = if ($cfg.Environment -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
+    $names = @("$prefix-caddy","$prefix-frontend","$prefix-report-worker","$prefix-backend")
+    $items = @('backend','frontend','caddy','source','Caddyfile','deploy.ps1','runtime.config.json','deployment-state.json')
+    $existing = @($items | Where-Object { Test-Path -LiteralPath (Join-Path $root $_) })
+    $media = [IO.Path]::GetFullPath([string]$cfg.MediaStoragePath).TrimEnd('\')
+    foreach ($item in $existing) {
+        $path = Join-Path $root $item
+        if ($media -eq $path -or $media.StartsWith($path + '\',[StringComparison]::OrdinalIgnoreCase)) { throw "Image storage overlaps uninstall target: $path" }
+        if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link at uninstall target: $path" }
+    }
+    $registered = @(Get-CimInstance Win32_Service -ErrorAction Stop | Where-Object { $_.Name -in $names })
+    foreach ($svc in $registered) {
+        if ($svc.PathName -notmatch [regex]::Escape((Join-Path $root 'deploy.ps1'))) { throw "Unexpected service registration: $($svc.Name)" }
+    }
+    if (-not $existing.Count -and -not $registered.Count) { Write-Host 'No deployment installed.'; return }
+    Write-Host '============================================' -ForegroundColor Cyan
+    Write-Host ' Uninstall Complete Deployment' -ForegroundColor Cyan
+    Write-Host '============================================' -ForegroundColor Cyan
+    Write-Host " Installation: $root"
+    Write-Host ' Windows services will be stopped and unregistered.'
+    Write-Host ' Application files will be moved to a local uninstall archive.'
+    Write-Host ' MySQL, images, uploads junction, exports, logs and older backups will be retained.'
+    if ((Read-Host 'Type YES to uninstall the complete deployment') -cne 'YES') { Write-Host 'Uninstall cancelled.'; return }
+    Initialize-DeployLog $cfg
+    foreach ($name in $names) {
+        $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if ($svc -and $svc.Status -ne 'Stopped') { Stop-Service -Name $name -ErrorAction Stop; $svc.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30)) }
+    }
+    foreach ($name in $names) {
+        if (Get-Service -Name $name -ErrorAction SilentlyContinue) {
+            & sc.exe delete $name | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "Could not unregister $name; files retained. Retry uninstall after resolving service error." }
+            Write-Success "Unregistered $name"
+        }
+    }
+    $archive = Join-Path $root ("uninstalled-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+    New-Item -ItemType Directory -Path $archive -ErrorAction Stop | Out-Null
+    foreach ($item in $existing) {
+        Move-Item -LiteralPath (Join-Path $root $item) -Destination (Join-Path $archive $item) -ErrorAction Stop
+        Write-Success "Archived $item"
+    }
+    Write-Success "Uninstalled. Application archive: $archive"
+    Write-DeployLog 'END' 'Uninstall completed; persistent data retained.'
+}
+function Show-CaddyNetworkConfig($cfg) {
+    Write-Host '============================================' -ForegroundColor Cyan
+    Write-Host ' Caddy Reverse Proxy Configuration' -ForegroundColor Cyan
+    Write-Host '============================================' -ForegroundColor Cyan
+    Write-Host " Caddy proxy : $($cfg.CaddyPort)"
+    Write-Host " Caddy admin : $($cfg.CaddyAdminPort)"
+    Write-Host " $($cfg.ApiPrefix)/* -> 127.0.0.1:$($cfg.BackendPort)"
+    Write-Host " /uploads/* -> 127.0.0.1:$($cfg.BackendPort)"
+    Write-Host " /health    -> 127.0.0.1:$($cfg.BackendPort)"
+    Write-Host " /*         -> 127.0.0.1:$($cfg.FrontendPort)"
+    $file = Join-Path $cfg.InstallRoot 'Caddyfile'
+    if (Test-Path -LiteralPath $file) { Write-Host ''; Write-Host ' Installed Caddyfile:'; Get-Content -LiteralPath $file | Out-Host }
+    else { Write-Host ' Caddy is not installed yet; routes shown are planned.' }
+    Write-Host ' Edit deploy.config.json for port changes, then run Install / Update.'
+    Write-Host ' Attendance API, uploads and health routes are required and cannot be removed here.'
+}
 function Show-DeploymentMenu([string]$initialEnvironment) {
     while ($true) {
         $summary = Get-DeploymentConfig
@@ -409,19 +473,25 @@ function Show-DeploymentMenu([string]$initialEnvironment) {
         Write-Host " Environment: $chosen"
         Write-Host " Install path: $($summary.InstallRoot)"
         Write-Host " Image storage: $($summary.MediaStoragePath)"
+        $state = $null
         $statePath = Join-Path $summary.InstallRoot 'deployment-state.json'
         if (Test-Path -LiteralPath $statePath) {
             try { $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json; Write-Host " Deployment: $($state.current.versionName)" -ForegroundColor Green } catch { Write-Warning 'Cannot read deployment history' }
         }
         Write-Host ''
         Write-Host '1) Check prerequisites'
-        Write-Host '2) Install / Update complete deployment'
-        Write-Host '3) Service status / health check'
-        Write-Host '4) Start services'
-        Write-Host '5) Stop services'
-        Write-Host '6) Restart services'
-        Write-Host '7) Open logs folder'
-        Write-Host '8) Rollback deployment'
+        $prefix = if ($chosen -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
+        $installed = @(Get-Service -Name @("$prefix-backend","$prefix-frontend","$prefix-caddy") -ErrorAction SilentlyContinue).Count -gt 0
+        if ($installed) { Write-Host '2) Update complete deployment' } else { Write-Host '2) Install complete deployment' }
+        Write-Host '3) Uninstall complete deployment'
+        Write-Host '4) Service status / health check'
+        Write-Host '5) Start services'
+        Write-Host '6) Stop services'
+        Write-Host '7) Caddy network config'
+        Write-Host '8) Open logs folder'
+        if ($state -and @($state.versions).Count -ge 2) {
+            Write-Host "9) Rollback deployment ($($state.current.versionName) -> $($state.versions[-2].versionName))"
+        } else { Write-Host '9) Rollback deployment [requires two successful versions]' -ForegroundColor DarkGray }
         Write-Host 'Q) Quit'
         $choice = Read-Host 'Select option'
         try {
@@ -439,15 +509,17 @@ function Show-DeploymentMenu([string]$initialEnvironment) {
                         Invoke-MenuChild $chosen @('-DriveConfirmed')
                     }
                 }
-                '3' { Invoke-MenuChild $chosen @('-Status') }
-                '7' { $dir = Join-Path $summary.InstallRoot 'logs'; if (Test-Path -LiteralPath $dir) { Invoke-Item -LiteralPath $dir } else { Write-Warning 'No logs folder yet.' } }
-                '8' { Invoke-MenuChild $chosen @('-Rollback') }
-                { $_ -in @('4','5','6') } {
+                '3' { Uninstall-Deployment $summary }
+                '4' { Invoke-MenuChild $chosen @('-Status') }
+                '7' { Show-CaddyNetworkConfig $summary }
+                '8' { $dir = Join-Path $summary.InstallRoot 'logs'; if (Test-Path -LiteralPath $dir) { Invoke-Item -LiteralPath $dir } else { Write-Warning 'No logs folder yet.' } }
+                '9' { Invoke-MenuChild $chosen @('-Rollback') }
+                { $_ -in @('5','6') } {
                     $prefix = if ($chosen -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
                     $names = @("$prefix-backend","$prefix-frontend","$prefix-caddy")
                     foreach ($name in $names) { if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { throw "Service not installed: $name" } }
-                    if ($choice -in @('5','6')) { for ($i=$names.Count-1; $i -ge 0; $i--) { Stop-Service -Name $names[$i] -ErrorAction Stop } }
-                    if ($choice -in @('4','6')) { foreach ($name in $names) { Start-Service -Name $name -ErrorAction Stop } }
+                    if ($choice -eq '6') { for ($i=$names.Count-1; $i -ge 0; $i--) { Stop-Service -Name $names[$i] -ErrorAction Stop } }
+                    if ($choice -eq '5') { foreach ($name in $names) { Start-Service -Name $name -ErrorAction Stop } }
                 }
                 'q' { return }
                 default { Write-Warning 'Invalid option' }
