@@ -2,6 +2,7 @@
 #Requires -RunAsAdministrator
 param([switch]$DryRun, [switch]$Status, [switch]$Configure, [switch]$ConfigureSecrets, [switch]$NonInteractive, [switch]$DriveConfirmed, [switch]$Rollback,
     [ValidateSet('production','development')][string]$Environment,
+    [switch]$ApplyRecordedRollback,
     [ValidateSet('Deploy','Frontend','Backend','Caddy')][string]$Mode = 'Deploy')
 
 $ErrorActionPreference = 'Stop'
@@ -505,99 +506,23 @@ function Show-Preflight($cfg, [string]$envName, [switch]$RequireReady) {
 function Invoke-ManualRollback($cfg) {
     if ($NonInteractive -or $DryRun -or $Status -or $Configure -or $ConfigureSecrets) { throw 'Rollback requires an interactive standalone operation.' }
     Assert-ConfigIsolation $cfg
-    $root = [IO.Path]::GetFullPath([string]$cfg.InstallRoot).TrimEnd('\')
-    $statePath = Join-Path $root 'deployment-state.json'
+    $statePath = Join-Path $cfg.InstallRoot 'deployment-state.json'
     Write-Host '============================================' -ForegroundColor Cyan
     Write-Host ' Rollback Complete Deployment' -ForegroundColor Cyan
     Write-Host '============================================' -ForegroundColor Cyan
     if (-not (Test-Path -LiteralPath $statePath)) { Write-Warning 'No successful deployment saved yet.'; return }
     $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
     $versions = @($state.versions)
-    if ($versions.Count -lt 2) { Write-Host " Saved deployment: $($state.current.versionName)"; Write-Warning 'A previous successful deployment has not been saved yet. Complete an update first.'; return }
+    if ($versions.Count -lt 2) { Write-Host " Saved deployment: $($state.current.versionName)"; Write-Warning 'A previous successful deployment has not been saved yet.'; return }
     if ($state.current.versionName -ne $versions[-1].versionName) { throw 'Deployment history is inconsistent.' }
     $previous = $versions[-2]
     Write-Host " Current deployment : $($state.current.versionName)" -ForegroundColor Green
     Write-Host " Rollback target    : $($previous.versionName)" -ForegroundColor Yellow
     Write-Host " Backend  : $($state.current.backendCommit) -> $($previous.backendCommit)"
     Write-Host " Frontend : $($state.current.frontendCommit) -> $($previous.frontendCommit)"
-    Write-Host " State file: $statePath"
-    $snapshot = [IO.Path]::GetFullPath([string]$state.current.backupPath)
-    if ((Split-Path $snapshot -Parent) -ne $root -or (Split-Path $snapshot -Leaf) -notmatch '^backup-[0-9-]+$') { throw 'Invalid backup path in deployment history.' }
-    $allowedItems = @('backend','frontend','Caddyfile','deploy.ps1','runtime.config.json')
-    $items = if ($state.current.PSObject.Properties['backupItems']) { @($state.current.backupItems) } else { $allowedItems }
-    if (-not $items.Count -or @($items | Where-Object { $_ -notin $allowedItems }).Count -or @($items | Select-Object -Unique).Count -ne $items.Count) { throw 'Invalid rollback manifest' }
-    foreach ($item in $items) {
-        foreach ($base in @($root,$snapshot)) {
-            $p = Join-Path $base $item
-            if (-not (Test-Path -LiteralPath $p)) { throw "Required rollback file missing: $p. Older backups without Caddyfile cannot be restored automatically." }
-            if ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected junction in rollback path: $p" }
-        }
-    }
-    foreach ($base in @($root,$snapshot)) {
-        foreach ($item in @($items | Where-Object { $_ -in @('backend','frontend') })) {
-            $p = Join-Path $base $item
-            if (@(Get-ChildItem -LiteralPath $p -Recurse -Force -Attributes ReparsePoint -ErrorAction Stop).Count) { throw "Rollback refused: unexpected links inside $p" }
-        }
-    }
-    $oldRuntime = if ($items -contains 'runtime.config.json') { Get-Content -LiteralPath (Join-Path $snapshot 'runtime.config.json') -Raw | ConvertFrom-Json } else { Get-Content -LiteralPath (Join-Path $root 'runtime.config.json') -Raw | ConvertFrom-Json }
-    $liveRuntime = Get-Content -LiteralPath (Join-Path $root 'runtime.config.json') -Raw | ConvertFrom-Json
-    foreach ($key in @('FrontendPort','BackendPort','FrontendOrigin','NodeExe','MediaStoragePath')) {
-        if ([string]$oldRuntime.$key -ne [string]$liveRuntime.$key) { throw "Rollback across runtime configuration changes is not supported: $key" }
-    }
-    $oldCaddy = if ($items -contains 'Caddyfile') { Get-Content -LiteralPath (Join-Path $snapshot 'Caddyfile') -Raw } else { Get-Content -LiteralPath (Join-Path $root 'Caddyfile') -Raw }
-    $liveCaddy = Get-Content -LiteralPath (Join-Path $root 'Caddyfile') -Raw
-    if ($oldCaddy -ne $liveCaddy) { throw 'Rollback across Caddy routing changes requires manual review.' }
-    $liveEnv = Join-Path $root 'backend\.env'
-    $backupEnv = if ($items -contains 'backend') { Join-Path $snapshot 'backend\.env' } else { $liveEnv }
-    if (-not (Test-Path -LiteralPath $liveEnv) -or -not (Test-Path -LiteralPath $backupEnv)) { throw 'Required backend environment file missing.' }
-    if ((Get-FileHash -LiteralPath $liveEnv).Hash -ne (Get-FileHash -LiteralPath $backupEnv).Hash) { throw 'Backend environment differs from backup; rollback stopped to preserve current database, SMTP and JWT settings.' }
-    $prefix = if ($cfg.Environment -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
-    $names = @("$prefix-backend","$prefix-frontend","$prefix-caddy")
-    foreach ($name in $names) { if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { throw "Required service missing: $name" } }
-    Write-Host "Rollback: $($state.current.versionName) -> $($previous.versionName)"
-    Write-Host 'Database, image storage and exports will not be restored or deleted.'
+    Write-Host ' Restore recorded Git commits; preserve current database, credentials and media.'
     if ((Read-Host 'Continue rollback? (y/N)') -ne 'y') { return }
-    Initialize-DeployLog $cfg
-    $rescue = Join-Path $root ("backup-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
-    New-Item -ItemType Directory -Path $rescue -ErrorAction Stop | Out-Null
-    $running = @($names | Where-Object { (Get-Service -Name $_).Status -eq 'Running' })
-    $moved = @()
-    $restored = @()
-    try {
-        Write-Step 'Stopping services for rollback'
-        for ($i=$names.Count-1; $i -ge 0; $i--) { Set-AttendanceServiceState $names[$i] 'stop' }
-        foreach ($item in $items) {
-            Move-Item -LiteralPath (Join-Path $root $item) -Destination (Join-Path $rescue $item) -ErrorAction Stop
-            $moved += $item
-            Move-Item -LiteralPath (Join-Path $snapshot $item) -Destination (Join-Path $root $item) -ErrorAction Stop
-            $restored += $item
-        }
-        Write-Step 'Starting restored services and checking health'
-        foreach ($name in $names) { Set-AttendanceServiceState $name 'start' }
-        foreach ($url in @("http://127.0.0.1:$($cfg.BackendPort)/health","http://127.0.0.1:$($cfg.FrontendPort)/","http://127.0.0.1:$($cfg.CaddyPort)/api/health","http://127.0.0.1:$($cfg.CaddyPort)/","http://127.0.0.1:$($cfg.CaddyAdminPort)/config/")) {
-            $healthy = $false
-            Start-Spinner 'Waiting for restored service...'
-            try {
-                for ($i=0; $i -lt 20; $i++) {
-                    try { if ((Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 2).StatusCode -eq 200) { $healthy=$true; break } } catch {}
-                    Start-Sleep -Seconds 1
-                }
-            } finally { Stop-Spinner }
-            if (-not $healthy) { throw "Rollback health check failed: $url" }
-            Write-Success "$(Get-HealthEndpointName $url $cfg) : HTTP 200 ($url)"
-        }
-        $record = [pscustomobject]@{ versionName=$previous.versionName; deployedAt=$previous.deployedAt; backendCommit=$previous.backendCommit; frontendCommit=$previous.frontendCommit; backupPath=$rescue; backupItems=@($items); environment=$cfg.Environment }
-        $reordered = @($versions | Select-Object -First ($versions.Count-2)) + @($state.current,$record)
-        Save-LocalJson $statePath ([pscustomobject]@{ current=$record; versions=$reordered })
-        Write-Success "Rollback complete. Current: $($record.versionName)"
-    } catch {
-        Write-DeployLog 'ERROR' 'Rollback failed; attempting to restore the pre-rollback deployment.'
-        foreach ($name in $names) { Set-AttendanceServiceState $name 'stop' }
-        foreach ($item in $restored) { Move-Item -LiteralPath (Join-Path $root $item) -Destination (Join-Path $snapshot $item) -ErrorAction Stop }
-        foreach ($item in $moved) { Move-Item -LiteralPath (Join-Path $rescue $item) -Destination (Join-Path $root $item) -ErrorAction Stop }
-        foreach ($name in $running) { Set-AttendanceServiceState $name 'start' }
-        throw
-    }
+    Invoke-MenuChild ([string]$cfg.Environment) @('-DriveConfirmed','-ApplyRecordedRollback')
 }
 function Get-AttendanceServices($cfg) {
     $prefix = if ($cfg.Environment -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
@@ -886,6 +811,7 @@ if ($NonInteractive -and ($Configure -or $ConfigureSecrets)) { throw 'Configurat
 if ($Configure) { Edit-DeploymentConfig $config $configPath $Environment; return }
 if ($ConfigureSecrets) { Initialize-DeploymentSecrets $secretsPath $Environment -Edit -NoPrompt:$NonInteractive; return }
 if ($Rollback) { Invoke-ManualRollback $config; return }
+if ($ApplyRecordedRollback -and (-not $explicitEnvironment -or -not $DriveConfirmed -or $DryRun -or $Status -or $Configure -or $ConfigureSecrets)) { throw 'Recorded rollback requires the confirmed rollback menu operation.' }
 if (-not ($DryRun -or $Status)) {
     Write-Step 'Checking network access'
     $oldProgress = $ProgressPreference
@@ -931,7 +857,7 @@ $backend = Join-Path $installRoot 'backend'
 $frontend = Join-Path $installRoot 'frontend'
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $staging = Join-Path $installRoot "staging-$stamp"
-$backup = Join-Path $installRoot "backup-$stamp"
+$backup = Join-Path $installRoot ("recovery-" + $stamp + "-" + [guid]::NewGuid().ToString("N"))
 $backendStage = Join-Path $staging 'backend'
 $frontendStage = Join-Path $staging 'frontend'
 $caddyfile = Join-Path $installRoot 'Caddyfile'
@@ -980,6 +906,28 @@ function Sync-Repository([string]$url, [string]$branch, [string]$destination) {
     $actual = (& git -C $destination rev-parse HEAD).Trim()
     Assert-Exit 'Read selected revision'
     if ($actual -ne $candidate) { throw "Candidate checkout mismatch: $branch" }
+}
+function Select-RecordedCommit([string]$url,[string]$commit,[string]$destination) {
+    if ($commit -notmatch '^[a-fA-F0-9]{40}$') { throw 'Invalid recorded Git commit' }
+    if (-not (Test-Path -LiteralPath (Join-Path $destination '.git'))) { throw "Managed Git repository missing: $destination" }
+    $remote = (& git -C $destination remote get-url origin).Trim()
+    Assert-Exit 'Read rollback repository remote'
+    if ($remote -ne $url) { throw "Rollback repository remote mismatch: $destination" }
+    $dirty = & git -C $destination status --porcelain
+    Assert-Exit 'Check rollback repository'
+    if ($dirty) { throw "Uncommitted source changes: $destination" }
+    & git -C $destination cat-file -e "$commit^{commit}" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Invoke-LoggedCommand -File 'git' -Arguments @('-C',$destination,'fetch','origin',$commit) -Label "Fetch recorded commit $commit" -Component 'git'
+    }
+    Invoke-LoggedCommand -File 'git' -Arguments @('-C',$destination,'checkout','--detach',$commit) -Label "Select rollback commit $commit" -Component 'git'
+    $actual = (& git -C $destination rev-parse HEAD).Trim()
+    Assert-Exit 'Verify rollback commit'
+    if ($actual -ne $commit) { throw 'Recorded rollback commit mismatch' }
+}
+function Protect-RecordedCommit([string]$destination,[string]$commit) {
+    if ($commit -notmatch '^[a-fA-F0-9]{40}$') { throw 'Invalid deployment commit' }
+    Invoke-LoggedCommand -File 'git' -Arguments @('-C',$destination,'update-ref',"refs/ess-deployment/commits/$commit",$commit) -Label "Retain deployment commit $commit" -Component 'git'
 }
 function Ensure-Service([string]$name, [string]$script, [string]$arguments) {
     if (Get-Service -Name $name -ErrorAction SilentlyContinue) { Write-Success "Service registration retained: $name"; return }
@@ -1097,20 +1045,34 @@ $secrets = Get-Content $secretsPath -Raw | ConvertFrom-Json
 if (-not $secrets.db -or [string]$secrets.db.host -match '^REPLACE_|^$' -or [string]$secrets.db.name -match '^REPLACE_|^$' -or [string]$secrets.db.user -match '^REPLACE_|^$' -or [string]$secrets.db.password -match '^REPLACE_|^$' -or [int]$secrets.db.port -lt 1 -or [int]$secrets.db.port -gt 65535) {
     throw 'Set db.host, db.port, db.name, db.user, and db.password in deploy.secrets.json'
 }
+$statePath = Join-Path $installRoot 'deployment-state.json'
+$priorState = $null
+$rollbackTarget = $null
+if (Test-Path -LiteralPath $statePath) {
+    $priorState = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+    if (-not $priorState.current -or -not @($priorState.versions).Count -or $priorState.current.versionName -ne @($priorState.versions)[-1].versionName) { throw 'Invalid deployment history' }
+}
+if ($ApplyRecordedRollback) {
+    if (-not $priorState -or @($priorState.versions).Count -lt 2) { throw 'No previous successful deployment' }
+    $rollbackTarget = @($priorState.versions)[-2]
+    if ($rollbackTarget.environment -ne $Environment) { throw 'Rollback environment mismatch' }
+}
 Write-Step "Synchronizing backend repository [$($config.BackendBranch)]"
-Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource
+if ($rollbackTarget) { Select-RecordedCommit ([string]$config.BackendRepo) ([string]$rollbackTarget.backendCommit) $backendSource }
+else { Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource }
 $backendCommit = (& git -C $backendSource rev-parse HEAD).Trim()
 Assert-Exit 'Read backend revision'
 Write-Success "Backend commit: $backendCommit"
 Write-Step "Synchronizing frontend repository [$($config.FrontendBranch)]"
-Sync-Repository ([string]$config.FrontendRepo) ([string]$config.FrontendBranch) $frontendSource
+if ($rollbackTarget) { Select-RecordedCommit ([string]$config.FrontendRepo) ([string]$rollbackTarget.frontendCommit) $frontendSource }
+else { Sync-Repository ([string]$config.FrontendRepo) ([string]$config.FrontendBranch) $frontendSource }
 $frontendCommit = (& git -C $frontendSource rev-parse HEAD).Trim()
 Assert-Exit 'Read frontend revision'
 Write-Success "Frontend commit: $frontendCommit"
 Assert-Path (Join-Path $backendSource 'requirements.txt') 'Python requirements'
 Assert-Path (Join-Path $frontendSource 'package-lock.json') 'npm lockfile'
 
-New-Item -ItemType Directory -Path $installRoot, (Join-Path $installRoot 'caddy'), (Join-Path $installRoot 'exports'), $staging, $backup -Force | Out-Null
+New-Item -ItemType Directory -Path $installRoot, (Join-Path $installRoot 'caddy'), (Join-Path $installRoot 'exports'), $staging -Force | Out-Null
 Write-Step 'Checking existing Caddy executable'
 $caddyValid = $false
 if (Test-Path -LiteralPath $caddyExe) {
@@ -1241,14 +1203,14 @@ $envLines = @(
     (Dotenv-Line 'MEDIA_STORAGE_PATH' $mediaStorage),
     (Dotenv-Line 'REPORT_EXPORT_ROOT' (Join-Path $installRoot 'exports'))
 )
-$statePath = Join-Path $installRoot 'deployment-state.json'
-$priorState = $null
-if (Test-Path -LiteralPath $statePath) {
-    $priorState = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
-    if (-not $priorState.current -or -not @($priorState.versions).Count) { throw 'Invalid deployment history' }
-}
 $desiredEnv = $envLines -join [char]10
 $desiredFrontendEnv = "VITE_API_BASE_URL=same-origin" + [char]10
+if ($rollbackTarget) {
+    # Rebuild previous application code using current operational settings.
+    # Never reintroduce archived passwords, JWT keys or image paths.
+    Assert-Path $installedEnv 'Current backend environment'
+    $desiredEnv = Get-Content -LiteralPath $installedEnv -Raw
+}
 $backendChanged = (-not $priorState -or $priorState.current.backendCommit -ne $backendCommit -or -not (Test-Path -LiteralPath (Join-Path $backend '.venv\Scripts\python.exe')) -or -not (Test-Path -LiteralPath $installedEnv) -or (Get-Content -LiteralPath $installedEnv -Raw) -cne $desiredEnv)
 $frontEnv = Join-Path $frontend '.env.production'
 $frontendChanged = (-not $priorState -or $priorState.current.frontendCommit -ne $frontendCommit -or -not (Test-Path -LiteralPath (Join-Path $frontend 'dist\index.html')) -or -not (Test-Path -LiteralPath (Join-Path $frontend 'serve-frontend.cjs')) -or -not (Test-Path -LiteralPath $frontEnv) -or (Get-Content -LiteralPath $frontEnv -Raw) -cne $desiredFrontendEnv)
@@ -1264,7 +1226,12 @@ Push-Location $backendStage
 try {
     Invoke-LoggedCommand -File $pythonExe -Arguments @('-m','venv','.venv') -Label 'Create Python environment' -Component 'backend'
     Invoke-LoggedCommand -File (Join-Path $backendStage '.venv\Scripts\python.exe') -Arguments @('-m','pip','install','--disable-pip-version-check','--progress-bar','off','-r','requirements.txt') -Label 'Install backend dependencies' -Component 'backend'
-    Invoke-LoggedCommand -File (Join-Path $backendStage '.venv\Scripts\python.exe') -Arguments @('-c',"from app.core.config import settings; assert settings.DB_DRIVER == 'mysql'; assert settings.MEDIA_STORAGE_PATH; from app.services.image_storage import ImageStorageService; assert ImageStorageService.UPLOAD_ROOT == settings.media_storage_path") -Label 'Validate backend MySQL and configured media storage' -Component 'backend' -Sensitive
+    $mediaCheck = "from app.core.config import settings; assert settings.DB_DRIVER == 'mysql'; from app.services.image_storage import ImageStorageService; from pathlib import Path; import os; expected=Path(os.environ['ESS_EXPECTED_MEDIA']).resolve(); root=ImageStorageService.UPLOAD_ROOT; assert root.resolve() == expected or (not hasattr(settings,'MEDIA_STORAGE_PATH') and root.name == 'uploads')"
+    $priorExpectedMedia = [Environment]::GetEnvironmentVariable('ESS_EXPECTED_MEDIA','Process')
+    $env:ESS_EXPECTED_MEDIA = $mediaStorage
+    try {
+        Invoke-LoggedCommand -File (Join-Path $backendStage '.venv\Scripts\python.exe') -Arguments @('-c',$mediaCheck) -Label 'Validate backend MySQL and configured media storage' -Component 'backend' -Sensitive
+    } finally { [Environment]::SetEnvironmentVariable('ESS_EXPECTED_MEDIA',$priorExpectedMedia,'Process') }
     Invoke-LoggedCommand -File (Join-Path $backendStage '.venv\Scripts\python.exe') -Arguments @('-c',"from sqlalchemy import text; from app.core.database import engine; connection=engine.connect(); print(connection.execute(text('SELECT 1')).scalar()); connection.close()") -Label 'Connect to MySQL service' -Component 'backend' -Sensitive
 } finally { Pop-Location }
 Write-Success 'Backend configuration and MySQL connection verified'
@@ -1362,20 +1329,23 @@ if ($backendChanged) { $changedItems += 'backend' }
 if ($frontendChanged) { $changedItems += 'frontend' }
 if ($caddyChanged) { $changedItems += 'Caddyfile' }
 $healthUrls = @("http://127.0.0.1:$($config.BackendPort)/health","http://127.0.0.1:$($config.FrontendPort)/","http://127.0.0.1:$($config.CaddyPort)$($config.ApiPrefix)/health","http://127.0.0.1:$($config.CaddyPort)/","http://127.0.0.1:$($config.CaddyAdminPort)/config/")
-if (-not $changedItems.Count -and -not $services.Count) {
+if (-not $changedItems.Count -and -not $services.Count -and -not $rollbackTarget) {
     foreach ($name in @($backendService,$frontendService,$caddyService)) { Set-AttendanceServiceState $name 'start' }
     foreach ($url in $healthUrls) { Wait-Health $url }
     Write-Success "Everything is already current: $($priorState.current.versionName). No new deployment version created."
     Write-DeployLog 'END' 'No component or configuration changes.'
-    Remove-Item -LiteralPath $staging,$backup -Recurse -Force -ErrorAction Stop
+    Remove-InstallTreeSafely $staging
     return
 }
 Write-Host " Components/files changing: $($changedItems -join ', ')"
 Write-Host " Services affected: $($services -join ', ')"
-$runningBefore = @($services | Where-Object { (Get-Service -Name $_ -ErrorAction SilentlyContinue).Status -eq 'Running' })
+$runningBefore = @(@($allServices) + @($workerService) | Where-Object { (Get-Service -Name $_ -ErrorAction SilentlyContinue).Status -eq 'Running' })
 $createdServices = @()
 $swapStarted = $false
+$recoveryVerified = $false
+$stateCommitted = $false
 try {
+    New-Item -ItemType Directory -Path $backup -ErrorAction Stop | Out-Null
     if ($caddyChanged -and (Test-Path $caddyfile)) { $oldCaddyfile = Get-Content $caddyfile -Raw; Copy-Item -LiteralPath $caddyfile -Destination (Join-Path $backup 'Caddyfile') }
     foreach ($runner in $runnerNames) {
         $runnerPath = Join-Path $installRoot $runner
@@ -1435,29 +1405,53 @@ try {
             else { Write-Host "Retired worker unregistered: $workerService" -ForegroundColor Green }
         } catch { Write-Warning "Could not unregister retired worker: $workerService" }
     }
-    # Only promote changed, fully healthy deployments. State write is transactional.
-    if ($changedItems.Count) {
-        $history = @()
-        if ($priorState) { $history = @($priorState.versions) }
-        $version = "v$($history.Count + 1)"
-        $record = [pscustomobject]@{ versionName=$version; deployedAt=(Get-Date).ToString('o'); backendCommit=$backendCommit; frontendCommit=$frontendCommit; backupPath=$backup; backupItems=@($changedItems); environment=$Environment }
-        Save-LocalJson $statePath ([pscustomobject]@{ current=$record; versions=@($history + $record) })
-        Write-Success "Deployment promoted: $version"
+    # MO-style version state: only current + previous successful revisions.
+    # Keep an increasing counter even when manually switching back to an older label.
+    $history = @()
+    $highest = 0
+    if ($priorState) {
+        $history = @($priorState.versions)
+        $highest = [int]$priorState.highestVersion
+        foreach ($entry in $history) {
+            if ([string]$entry.versionName -match '^v(\d+)$') { $highest = [Math]::Max($highest,[int]$Matches[1]) }
+        }
+    }
+    if ($rollbackTarget -or $changedItems.Count) {
+        Protect-RecordedCommit $backendSource $backendCommit
+        Protect-RecordedCommit $frontendSource $frontendCommit
+        if ($priorState) {
+            Protect-RecordedCommit $backendSource ([string]$priorState.current.backendCommit)
+            Protect-RecordedCommit $frontendSource ([string]$priorState.current.frontendCommit)
+        }
+        if ($rollbackTarget) { $version = [string]$rollbackTarget.versionName }
+        else { $highest++; $version = "v$highest" }
+        $record = [pscustomobject]@{ versionName=$version; deployedAt=(Get-Date).ToString('o'); backendCommit=$backendCommit; frontendCommit=$frontendCommit; environment=$Environment }
+        $newHistory = @()
+        if ($priorState) {
+            $old = $priorState.current
+            $newHistory += [pscustomobject]@{versionName=$old.versionName;deployedAt=$old.deployedAt;backendCommit=$old.backendCommit;frontendCommit=$old.frontendCommit;environment=$old.environment}
+        }
+        $newHistory += $record
+        Save-LocalJson $statePath ([pscustomobject]@{ current=$record; versions=$newHistory; highestVersion=$highest })
+        $stateCommitted = $true
+        if ($rollbackTarget) { Write-Success "Rollback complete. Current: $version" }
+        else { Write-Success "Deployment promoted: $version" }
     } else { Write-Success "Services repaired; deployment remains $($priorState.current.versionName)" }
+    $recoveryVerified = $true
     Write-Success "Deployment healthy at $frontendOrigin"
-    Write-Host "Backup: $backup"
     Write-DeployLog 'END' 'Deployment completed successfully.'
 } catch {
     $failure = $_
     Write-DeployLog 'ERROR' 'Deployment failed; see console for details.'
     Write-Warning "Deployment failed: $($failure.Exception.Message)"
-    if (-not $swapStarted) { throw $failure }
+    if ($stateCommitted) { Write-Warning 'Deployment state already committed; retaining recovery files for manual inspection.'; throw $failure }
+    if (-not $swapStarted) { $recoveryVerified = $true; throw $failure }
     Write-Step 'Restoring previous application and service state'
     foreach ($name in $services) {
         Set-AttendanceServiceState $name 'stop'
     }
-    if ($backendMoved) { Remove-Item $backend -Recurse -Force -ErrorAction SilentlyContinue }
-    if ($frontendMoved) { Remove-Item $frontend -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($backendMoved) { Remove-InstallTreeSafely $backend }
+    if ($frontendMoved) { Remove-InstallTreeSafely $frontend }
     if (Test-Path (Join-Path $backup 'backend')) { Move-Item (Join-Path $backup 'backend') $backend }
     if (Test-Path (Join-Path $backup 'frontend')) { Move-Item (Join-Path $backup 'frontend') $frontend }
     if ($caddyChanged) {
@@ -1479,10 +1473,15 @@ try {
     if ($priorState) {
         if (@(@($backendService,$frontendService,$caddyService) | Where-Object { (Get-Service -Name $_ -ErrorAction SilentlyContinue).Status -ne 'Running' }).Count -eq 0) {
             foreach ($url in $healthUrls) { Wait-Health $url }
+            $recoveryVerified = $true
             Write-Success "Automatic rollback verified. Deployment remains $($priorState.current.versionName)."
         } else { Write-Warning "Previous files restored; prior service state was not fully running. Health not confirmed." }
-    } else { Write-Warning 'First installation failed; no prior successful version exists.' }
+    } else { Write-Warning 'First installation failed; no prior successful version exists.'; $recoveryVerified = $true }
     throw $failure
 } finally {
-    if (Test-Path $staging) { Remove-Item $staging -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $staging) { try { Remove-InstallTreeSafely $staging } catch { Write-Warning "Staging cleanup failed: $staging" } }
+    if ($recoveryVerified -and (Test-Path -LiteralPath $backup)) {
+        try { Remove-InstallTreeSafely $backup; Write-Host '    [OK] Temporary recovery files removed.' -ForegroundColor Green }
+        catch { Write-Warning "Temporary recovery cleanup failed: $backup" }
+    } elseif (Test-Path -LiteralPath $backup) { Write-Warning "Recovery files retained because recovery was not verified: $backup" }
 }
