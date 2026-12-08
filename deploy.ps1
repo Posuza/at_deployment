@@ -102,6 +102,32 @@ function Assert-ConfigIsolation($candidate, [string]$envName) {
     $otherPorts = @($keys | ForEach-Object { [int]$otherConfig.$_ })
     if (@($ports | Select-Object -Unique).Count -ne 4 -or @($ports | Where-Object { $_ -lt 1 -or $_ -gt 65535 -or $otherPorts -contains $_ }).Count -gt 0) { throw 'Ports must be valid, distinct and separate from the other environment' }
 }
+function Select-AttendanceInstallDrive($cfg, [string]$envName, [switch]$NoPrompt) {
+    $available = @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[A-Z]$' -and (Test-Path "$($_.Name):\") } | ForEach-Object { $_.Name.ToUpper() } | Sort-Object)
+    if (-not $available.Count) { throw 'No valid installation drive found' }
+    $oldRoot = [IO.Path]::GetFullPath([string]$cfg.InstallRoot).TrimEnd('\')
+    $current = [IO.Path]::GetPathRoot($oldRoot).TrimEnd('\').TrimEnd(':')
+    $choice = $current
+    if (-not $NoPrompt) {
+        Write-Host "Available drives: $($available -join ', ')"
+        $entered = Read-Host "Install drive [$current] (Q to cancel)"
+        if ($entered -eq 'q') { return $false }
+        if (-not [string]::IsNullOrWhiteSpace($entered)) { $choice = $entered.Trim().ToUpper().TrimEnd('\').TrimEnd(':') }
+    }
+    if ($choice -notin $available) { throw "Invalid drive: $choice. Available: $($available -join ', ')" }
+    $folder = if ($envName -eq 'development') { 'Ess_TA_DEV' } else { 'ess_ta' }
+    if ($choice -ne $current) {
+        $prefix = if ($envName -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
+        $existing = @(Get-Service -Name @("$prefix-backend","$prefix-report-worker","$prefix-frontend","$prefix-caddy") -ErrorAction SilentlyContinue)
+        if ($existing.Count -or (Test-Path (Join-Path $oldRoot 'runtime.config.json')) -or (Test-Path (Join-Path $oldRoot 'uploads')) -or (Test-Path (Join-Path $oldRoot 'at_image'))) { throw 'Existing installation or image storage detected. Changing drives requires manual migration; no files moved.' }
+        $newRoot = Join-Path ($choice + ':\') "ESS\$folder"
+        if ([IO.Path]::GetFullPath([string]$cfg.MediaStoragePath).TrimEnd('\') -eq (Join-Path $oldRoot 'at_image')) { $cfg.MediaStoragePath = Join-Path $newRoot 'at_image' }
+        $cfg.InstallRoot = $newRoot
+    }
+    Write-Host "Install path: $($cfg.InstallRoot)" -ForegroundColor Green
+    return $true
+}
+
 function Edit-DeploymentConfig($cfg, [string]$path, [string]$envName) {
     Write-Host "Configure $envName (Enter keeps current values)" -ForegroundColor Cyan
     $oldRoot = [string]$cfg.InstallRoot
@@ -278,6 +304,7 @@ if (-not ($DryRun -or $Status)) {
     Test-SystemPrerequisites
     Write-Host "STEP 2: Environment selected: $Environment" -ForegroundColor Cyan
     Write-Host 'STEP 3: Installation root' -ForegroundColor Cyan
+    if (-not (Select-AttendanceInstallDrive $config $Environment -NoPrompt:$NonInteractive)) { Write-Host 'Cancelled.'; return }
     Assert-ConfigIsolation $config $Environment
     Show-Preflight $config $Environment -RequireReady
     if (-not $config.FrontendPublicUrl -or $config.FrontendPublicUrl -match 'localhost|127\.0\.0\.1') {
@@ -305,6 +332,7 @@ if (-not ($DryRun -or $Status)) {
         $confirm = Read-Host 'Confirm these settings and continue installation? (y/N)'
         if ($confirm -ne 'y') { Write-Host 'Cancelled. No application or service changes made. Saved secrets retained.'; return }
     }
+    if (-not $NonInteractive) { Save-LocalJson $configPath $config }
     Write-Host 'STEP 5: Install / Update' -ForegroundColor Cyan
 }
 $sourceRoot = Split-Path $here -Parent
