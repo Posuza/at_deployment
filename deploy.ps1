@@ -49,11 +49,7 @@ if ($Mode -ne 'Deploy') {
 
 $here = $PSScriptRoot
 $configPath = Join-Path $here "$Environment.config.json"
-$secretsPath = Join-Path $here "$Environment.secrets.json"
-# Preserve existing production credentials on upgrade; never reuse them for development.
-if ($Environment -eq 'production' -and -not (Test-Path -LiteralPath $secretsPath)) {
-    $secretsPath = Join-Path $here 'deploy.secrets.json'
-}
+$secretsPath = Join-Path $here 'deploy.secrets.json'
 $config = Get-Content $configPath -Raw | ConvertFrom-Json
 $sourceRoot = Split-Path $here -Parent
 if ($Environment -eq 'development') { $sourceRoot = Join-Path $sourceRoot 'ess-ta-development-source' }
@@ -227,7 +223,26 @@ if ($config.FrontendPublicUrl -notmatch '^https?://[^/]+$' -or $config.FrontendP
     throw 'FrontendPublicUrl must be a browser reachable server origin without a trailing slash'
 }
 
-$secrets = Get-Content $secretsPath -Raw | ConvertFrom-Json
+$secretsDocument = Get-Content $secretsPath -Raw | ConvertFrom-Json
+if ($secretsDocument.PSObject.Properties['production'] -or $secretsDocument.PSObject.Properties['development']) {
+    $section = $secretsDocument.PSObject.Properties[$Environment]
+    if (-not $section -or -not $section.Value) { throw "Missing $Environment section in deploy.secrets.json" }
+    $secrets = $section.Value
+    if ($Environment -eq 'development' -and $secretsDocument.production -and $secretsDocument.production.db -and $secrets.db) {
+        $prodDb = $secretsDocument.production.db
+        if ([string]$prodDb.host -eq [string]$secrets.db.host -and [int]$prodDb.port -eq [int]$secrets.db.port -and [string]$prodDb.name -eq [string]$secrets.db.name) {
+            throw 'Development and production cannot use the same configured database'
+        }
+        if ($secretsDocument.production.JwtSecretKey -eq $secrets.JwtSecretKey -or $secretsDocument.production.ReportExportQueueKey -eq $secrets.ReportExportQueueKey) {
+            throw 'Development and production must use different signing and report queue keys'
+        }
+    }
+} elseif ($Environment -eq 'production') {
+    # Backward compatible with the original flat production credentials file.
+    $secrets = $secretsDocument
+} else {
+    throw 'Development requires a development section in deploy.secrets.json; do not reuse flat production credentials'
+}
 if ([string]$secrets.JwtSecretKey -match '^REPLACE_' -or ([string]$secrets.JwtSecretKey).Length -lt 32) { throw 'Set a unique JwtSecretKey of at least 32 characters' }
 if ([string]$secrets.ReportExportQueueKey -match '^REPLACE_' -or ([string]$secrets.ReportExportQueueKey).Length -lt 16) { throw 'Set a unique ReportExportQueueKey of at least 16 characters' }
 if (-not $secrets.db -or [string]$secrets.db.host -match '^REPLACE_|^$' -or [string]$secrets.db.name -match '^REPLACE_|^$' -or [string]$secrets.db.user -match '^REPLACE_|^$' -or [string]$secrets.db.password -match '^REPLACE_|^$' -or [int]$secrets.db.port -lt 1) {
