@@ -169,6 +169,17 @@ function Invoke-MenuChild([string]$envName, [string[]]$arguments) {
     if ($LASTEXITCODE -ne 0) { Write-Warning "Operation returned exit code $LASTEXITCODE" }
 }
 
+function Test-SystemPrerequisites {
+    Write-Host ''
+    Write-Host 'STEP 1: Check prerequisites' -ForegroundColor Cyan
+    $missing = @()
+    foreach ($tool in @('git','python','node.exe','npm.cmd','servy-cli','robocopy.exe')) {
+        $cmd = Get-Command $tool -ErrorAction SilentlyContinue
+        if ($cmd) { Write-Host "[OK] $tool" -ForegroundColor Green }
+        else { Write-Warning "[MISSING] $tool"; $missing += $tool }
+    }
+    if ($missing.Count) { throw "Missing prerequisites: $($missing -join ', '). Install them and retry." }
+}
 function Show-Preflight($cfg, [string]$envName, [switch]$RequireReady) {
     Write-Host ''
     Write-Host "Preflight: $envName" -ForegroundColor Cyan
@@ -176,11 +187,6 @@ function Show-Preflight($cfg, [string]$envName, [switch]$RequireReady) {
     Write-Host "Image storage: $($cfg.MediaStoragePath)"
     Write-Host "Branches: $($cfg.FrontendBranch) / $($cfg.BackendBranch)"
     $missing = @()
-    foreach ($tool in @('git','python','node.exe','npm.cmd','servy-cli','robocopy.exe')) {
-        $cmd = Get-Command $tool -ErrorAction SilentlyContinue
-        if ($cmd) { Write-Host "[OK] $tool" -ForegroundColor Green }
-        else { Write-Warning "[MISSING] $tool"; $missing += $tool }
-    }
     $drive = [IO.Path]::GetPathRoot([string]$cfg.InstallRoot)
     if (-not $drive -or -not (Test-Path -LiteralPath $drive)) { Write-Warning "[MISSING] Install drive $drive"; $missing += 'install drive' }
     else { Write-Host "[OK] Install drive $drive" -ForegroundColor Green }
@@ -244,7 +250,10 @@ function Show-DeploymentMenu([string]$initialEnvironment) {
     }
 }
 if (-not $PSBoundParameters.ContainsKey('Environment') -and -not ($DryRun -or $Status -or $Configure -or $ConfigureSecrets -or $NonInteractive)) {
-    $selection = Read-Host 'Environment: 1. Production  2. Development [2]'
+    Test-SystemPrerequisites
+    Write-Host 'STEP 2: Select environment' -ForegroundColor Cyan
+    $selection = Read-Host 'Environment: 1. Production  2. Development [2] (Q to exit)'
+    if ($selection -eq 'q') { return }
     if ($selection -notin @('','1','2')) { throw 'Select 1 or 2' }
     $chosen = if ($selection -eq '1') { 'production' } else { 'development' }
     $path = Join-Path $PSScriptRoot "$chosen.config.json"
@@ -266,13 +275,34 @@ if ($NonInteractive -and ($Configure -or $ConfigureSecrets)) { throw 'Configurat
 if ($Configure) { Edit-DeploymentConfig $config $configPath $Environment; return }
 if ($ConfigureSecrets) { Initialize-DeploymentSecrets $secretsPath $Environment -Edit -NoPrompt:$NonInteractive; return }
 if (-not ($DryRun -or $Status)) {
-    if (-not (Test-Path $configPath) -or -not $config.FrontendPublicUrl -or $config.FrontendPublicUrl -match 'localhost|127\.0\.0\.1') {
-        if ($NonInteractive) { throw 'Configure the public URL and environment first using -Configure' }
+    Test-SystemPrerequisites
+    Write-Host "STEP 2: Environment selected: $Environment" -ForegroundColor Cyan
+    Write-Host 'STEP 3: Installation root and configuration' -ForegroundColor Cyan
+    if (-not $NonInteractive) {
         Edit-DeploymentConfig $config $configPath $Environment
+    } elseif (-not (Test-Path $configPath) -or -not $config.FrontendPublicUrl -or $config.FrontendPublicUrl -match 'localhost|127\.0\.0\.1') {
+        throw 'Configure the public URL and environment first using -Configure'
     }
     Assert-ConfigIsolation $config $Environment
     Show-Preflight $config $Environment -RequireReady
-    Initialize-DeploymentSecrets $secretsPath $Environment -NoPrompt:$NonInteractive
+    Write-Host 'STEP 4: Database and secrets' -ForegroundColor Cyan
+    if (-not $NonInteractive) {
+        $editSecrets = Read-Host 'Update saved database and secrets? (y/N; missing values are prompted automatically)'
+        Initialize-DeploymentSecrets $secretsPath $Environment -Edit:($editSecrets -eq 'y')
+    } else {
+        Initialize-DeploymentSecrets $secretsPath $Environment -NoPrompt
+    }
+    Write-Host 'STEP 5: Confirm deployment' -ForegroundColor Cyan
+    Write-Host "Environment: $Environment"
+    Write-Host "Configuration: $configPath"
+    Write-Host "Secrets file: $secretsPath (values hidden)"
+    Write-Host "Install root: $($config.InstallRoot)"
+    Write-Host "Public URL: $($config.FrontendPublicUrl)"
+    if (-not $NonInteractive) {
+        $confirm = Read-Host 'Continue installation / update? (y/N)'
+        if ($confirm -ne 'y') { Write-Host 'Cancelled. No application or service changes made. Saved settings retained.'; return }
+    }
+    Write-Host 'STEP 6: Install / Update' -ForegroundColor Cyan
 }
 $sourceRoot = Split-Path $here -Parent
 if ($Environment -eq 'development') { $sourceRoot = Join-Path $sourceRoot 'ess-ta-development-source' }
