@@ -377,7 +377,46 @@ function Assert-ConfigIsolation($candidate) {
     $media = [IO.Path]::GetFullPath([string]$candidate.MediaStoragePath).TrimEnd('\')
     if ($root -eq $media -or $root.StartsWith($media+'\',[StringComparison]::OrdinalIgnoreCase) -or $media.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Image storage must be outside and separate from the installation root' }
     $otherPrefix = if ($candidate.Environment -eq 'development') { 'ess-ta' } else { 'ess-ta-dev' }
-    if (@(Get-Service -Name @("$otherPrefix-backend","$otherPrefix-frontend","$otherPrefix-caddy","$otherPrefix-report-worker") -ErrorAction SilentlyContinue).Count) { throw 'Other attendance environment services exist on this machine. Back up and reconcile the existing installation before changing environments.' }
+    $other = Get-OtherAttendanceInstallation $candidate
+    if ($other) {
+        $otherRuntime = Get-Content -LiteralPath (Join-Path $other 'runtime.config.json') -Raw | ConvertFrom-Json
+        $otherCaddy = Get-Content -LiteralPath (Join-Path $other 'Caddyfile') -Raw
+        $proxy = [regex]::Match($otherCaddy,'(?m)^\s*:(\d+)\s*\{')
+        $admin = [regex]::Match($otherCaddy,'(?m)^\s*admin\s+127\.0\.0\.1:(\d+)\s*$')
+        if (-not $proxy.Success -or -not $admin.Success -or -not $otherRuntime.FrontendPort -or -not $otherRuntime.BackendPort -or -not $otherRuntime.MediaStoragePath) { throw 'Cannot verify other environment ports and image storage; inspect installed configuration before continuing.' }
+        $otherPorts = @([int]$otherRuntime.FrontendPort,[int]$otherRuntime.BackendPort,[int]$proxy.Groups[1].Value,[int]$admin.Groups[1].Value)
+        if (@($ports | Where-Object { $_ -in $otherPorts }).Count) { throw 'Production and development ports must not overlap.' }
+        $otherMedia = [IO.Path]::GetFullPath([string]$otherRuntime.MediaStoragePath).TrimEnd('\')
+        foreach ($p in @($root,$media)) {
+          foreach ($q in @($other,$otherMedia)) {
+            if ($p -eq $q -or $p.StartsWith($q+'\',[StringComparison]::OrdinalIgnoreCase) -or $q.StartsWith($p+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Production and development installation/image directories must be separate.' }
+          }
+        }
+    }
+}
+function Get-OtherAttendanceInstallation($candidate) {
+    $otherEnv = if ($candidate.Environment -eq 'development') { 'production' } else { 'development' }
+    $otherCfg = [pscustomobject]@{Environment=$otherEnv}
+    $otherPrefix = if ($otherEnv -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
+    $otherServices = @(Get-Service -Name @("$otherPrefix-backend","$otherPrefix-frontend","$otherPrefix-caddy","$otherPrefix-report-worker") -ErrorAction SilentlyContinue)
+    $recorded = @(Get-InstallRoots $otherCfg | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'deployment-state.json') })
+    if ($otherServices.Count -or $recorded.Count) { return (Resolve-InstallRoot $otherCfg) }
+    return $null
+}
+function Assert-SeparateAttendanceDatabase($candidate,$secrets) {
+    $other = Get-OtherAttendanceInstallation $candidate
+    if (-not $other) { return }
+    $otherEnvFile = Join-Path $other 'backend\.env'
+    if (-not (Test-Path -LiteralPath $otherEnvFile -PathType Leaf)) { throw 'Cannot verify other environment database isolation.' }
+    $lines = @(Get-Content -LiteralPath $otherEnvFile | Where-Object { $_ -match '^\s*DB_NAME\s*=' })
+    if ($lines.Count -ne 1) { throw 'Cannot verify other environment database name.' }
+    $otherName = ($lines[0] -replace '^\s*DB_NAME\s*=\s*','').Trim().Trim('"').Trim("'")
+    $name = [string]$secrets.db.name
+    # Conservative: distinct schema names even if configured hosts differ (aliases may identify the same server).
+    if ($otherName -notmatch '^[A-Za-z0-9_$-]+$' -or $name -notmatch '^[A-Za-z0-9_$-]+$') { throw 'Use simple distinct database schema names for side-by-side deployments.' }
+    if ($name -eq $otherName) { throw 'Development and production must use different database names. Shared database deployment refused.' }
+    Write-Success 'Separate production/development database names verified'
+
 }
 function Select-InstallDrive($cfg, [string]$envName) {
     $roots = @(Get-InstallRoots $cfg)
@@ -1066,6 +1105,7 @@ if ($ApplyRecordedRollback) {
     $rollbackTarget = @($priorState.versions)[-2]
     if ($rollbackTarget.environment -ne $Environment) { throw 'Rollback environment mismatch' }
 }
+Assert-SeparateAttendanceDatabase $config $secrets
 Write-Step "Synchronizing backend repository [$($config.BackendBranch)]"
 if ($rollbackTarget) { Select-RecordedCommit ([string]$config.BackendRepo) ([string]$rollbackTarget.backendCommit) $backendSource }
 else { Sync-Repository ([string]$config.BackendRepo) ([string]$config.BackendBranch) $backendSource }
