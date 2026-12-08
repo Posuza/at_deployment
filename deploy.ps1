@@ -79,10 +79,28 @@ function Get-DefaultConfig([string]$envName) {
         ApiPrefix='/api'; DatabaseName="REPLACE_$($envName.ToUpper())_DB_NAME"; FrontendPublicUrl=$null; MediaStoragePath=(Join-Path $root 'at_image'); InstallRoot=$root
     }
 }
+function Get-DeploymentConfigDocument {
+    $path = Join-Path $PSScriptRoot 'deploy.config.json'
+    $example = Join-Path $PSScriptRoot 'deploy.config.example.json'
+    $doc = if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path -Raw | ConvertFrom-Json } elseif (Test-Path -LiteralPath $example) { Get-Content -LiteralPath $example -Raw | ConvertFrom-Json } else { [pscustomobject]@{production=(Get-DefaultConfig 'production');development=(Get-DefaultConfig 'development')} }
+    foreach ($name in @('production','development')) {
+        $property = $doc.PSObject.Properties[$name]
+        if (-not $property -or -not $property.Value -or $property.Value.Environment -ne $name) { throw "Missing or invalid $name section in deploy.config.json" }
+    }
+    return $doc
+}
+function Get-DeploymentConfig([string]$envName) {
+    $doc = Get-DeploymentConfigDocument
+    return $doc.PSObject.Properties[$envName].Value
+}
+function Save-DeploymentConfig($cfg, [string]$envName) {
+    $doc = Get-DeploymentConfigDocument
+    $doc.PSObject.Properties[$envName].Value = $cfg
+    Save-LocalJson (Join-Path $PSScriptRoot 'deploy.config.json') $doc
+}
 function Assert-ConfigIsolation($candidate, [string]$envName) {
     $other = if ($envName -eq 'production') { 'development' } else { 'production' }
-    $otherPath = Join-Path $PSScriptRoot "$other.config.json"
-    $otherConfig = if (Test-Path $otherPath) { Get-Content $otherPath -Raw | ConvertFrom-Json } else { Get-DefaultConfig $other }
+    $otherConfig = Get-DeploymentConfig $other
     foreach ($key in @('InstallRoot','MediaStoragePath')) {
         foreach ($otherKey in @('InstallRoot','MediaStoragePath')) {
             $a = [IO.Path]::GetFullPath([string]$candidate.$key).TrimEnd('\')
@@ -134,7 +152,7 @@ function Edit-DeploymentConfig($cfg, [string]$path, [string]$envName) {
     $cfg.FrontendPublicUrl = (Read-Setting 'Public browser URL' $origin -Required).TrimEnd('/')
     if ($cfg.FrontendPublicUrl -notmatch '^https?://[^/]+$' -or $cfg.FrontendPublicUrl -match 'localhost|127\.0\.0\.1') { throw 'Enter a browser reachable server origin (not localhost)' }
     Assert-ConfigIsolation $cfg $envName
-    Save-LocalJson $path $cfg
+    Save-DeploymentConfig $cfg $envName
     Write-Host "Configuration saved: $path" -ForegroundColor Green
 }
 function Initialize-DeploymentSecrets([string]$path, [string]$envName, [switch]$Edit, [switch]$NoPrompt) {
@@ -217,8 +235,7 @@ function Show-DeploymentMenu([string]$initialEnvironment) {
     while ($true) {
         Write-Host ''
         Write-Host "ESS Attendance Deployment [$chosen]" -ForegroundColor Cyan
-        $path = Join-Path $PSScriptRoot "$chosen.config.json"
-        $summary = if (Test-Path $path) { Get-Content $path -Raw | ConvertFrom-Json } else { Get-DefaultConfig $chosen }
+        $summary = Get-DeploymentConfig $chosen
         Write-Host "Install root: $($summary.InstallRoot)"
         Write-Host "Public URL: $($summary.FrontendPublicUrl)"
         Write-Host '1. Install / Update'
@@ -262,17 +279,16 @@ if (-not $PSBoundParameters.ContainsKey('Environment') -and -not ($DryRun -or $S
     if ($selection -eq 'q') { return }
     if ($selection -notin @('','1','2')) { throw 'Select 1 or 2' }
     $chosen = if ($selection -eq '1') { 'production' } else { 'development' }
-    $path = Join-Path $PSScriptRoot "$chosen.config.json"
-    $initial = if (Test-Path $path) { Get-Content $path -Raw | ConvertFrom-Json } else { Get-DefaultConfig $chosen }
+    $initial = Get-DeploymentConfig $chosen
     Show-Preflight $initial $chosen
     Show-DeploymentMenu $chosen
     return
 }
 
 $here = $PSScriptRoot
-$configPath = Join-Path $here "$Environment.config.json"
+$configPath = Join-Path $here 'deploy.config.json'
 $secretsPath = Join-Path $here 'deploy.secrets.json'
-$config = if (Test-Path $configPath) { Get-Content $configPath -Raw | ConvertFrom-Json } else { Get-DefaultConfig $Environment }
+$config = Get-DeploymentConfig $Environment
 if ($config.Environment -ne $Environment) { throw 'Configuration environment mismatch' }
 $expectedBranch = if ($Environment -eq 'production') { 'main' } else { 'development' }
 if ($config.FrontendBranch -ne $expectedBranch -or $config.BackendBranch -ne $expectedBranch) { throw "Both source branches must be $expectedBranch for $Environment" }
@@ -308,11 +324,8 @@ if (-not ($DryRun -or $Status)) {
         $config | Add-Member -NotePropertyName DatabaseName -NotePropertyValue $dbName -Force
     }
     $otherEnvironment = if ($Environment -eq 'production') { 'development' } else { 'production' }
-    $otherPath = Join-Path $here "$otherEnvironment.config.json"
-    if (Test-Path $otherPath) {
-        $otherConfig = Get-Content $otherPath -Raw | ConvertFrom-Json
-        if ($dbName -eq [string]$otherConfig.DatabaseName) { throw 'Production and development database names must differ' }
-    }
+    $otherConfig = Get-DeploymentConfig $otherEnvironment
+    if ($dbName -eq [string]$otherConfig.DatabaseName) { throw 'Production and development database names must differ' }
     Write-Host "Environment: $Environment"
     Write-Host "Install root: $($config.InstallRoot)"
     Write-Host "Public URL: $($config.FrontendPublicUrl)"
@@ -324,7 +337,7 @@ if (-not ($DryRun -or $Status)) {
         $confirm = Read-Host 'Confirm these settings and continue installation? (y/N)'
         if ($confirm -ne 'y') { Write-Host 'Cancelled. No application or service changes made. Saved secrets retained.'; return }
     }
-    if (-not $NonInteractive) { Save-LocalJson $configPath $config }
+    if (-not $NonInteractive) { Save-DeploymentConfig $config $Environment }
     Write-Host 'STEP 5: Install / Update' -ForegroundColor Cyan
 }
 $sourceRoot = Split-Path $here -Parent

@@ -1,0 +1,34 @@
+{
+  "production": {
+    "Environment": "production",
+    "FrontendRepo": "https://github.com/Posuza/ESS_AT_FRONTEND.git",
+    "FrontendBranch": "main",
+    "BackendRepo": "https://github.com/Posuza/ESS_AT_BACKEND.git",
+    "BackendBranch": "main",
+    "FrontendPort": 3212,
+    "BackendPort": 8212,
+    "CaddyPort": 9092,
+    "CaddyAdminPort": 2022,
+    "ApiPrefix": "/api",
+    "FrontendPublicUrl": null,
+    "MediaStoragePath": "C:\\ESS\\ess_ta\\at_image",
+    "InstallRoot": "C:\\ESS\\ess_ta",
+    "DatabaseName": "REPLACE_PRODUCTION_DB_NAME"
+  },
+  "development": {
+    "Environment": "development",
+    "FrontendRepo": "https://github.com/Posuza/ESS_AT_FRONTEND.git",
+    "FrontendBranch": "development",
+    "BackendRepo": "https://github.com/Posuza/ESS_AT_BACKEND.git",
+    "BackendBranch": "development",
+    "FrontendPort": 3213,
+    "BackendPort": 8213,
+    "CaddyPort": 9093,
+    "CaddyAdminPort": 2023,
+    "ApiPrefix": "/api",
+    "FrontendPublicUrl": null,
+    "MediaStoragePath": "C:\\ESS\\Ess_TA_DEV\\at_image",
+    "InstallRoot": "C:\\ESS\\Ess_TA_DEV",
+    "DatabaseName": "REPLACE_DEVELOPMENT_DB_NAME"
+  }
+}
