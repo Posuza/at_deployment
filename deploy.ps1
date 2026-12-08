@@ -277,32 +277,35 @@ if ($ConfigureSecrets) { Initialize-DeploymentSecrets $secretsPath $Environment 
 if (-not ($DryRun -or $Status)) {
     Test-SystemPrerequisites
     Write-Host "STEP 2: Environment selected: $Environment" -ForegroundColor Cyan
-    Write-Host 'STEP 3: Installation root and configuration' -ForegroundColor Cyan
-    if (-not $NonInteractive) {
-        Edit-DeploymentConfig $config $configPath $Environment
-    } elseif (-not (Test-Path $configPath) -or -not $config.FrontendPublicUrl -or $config.FrontendPublicUrl -match 'localhost|127\.0\.0\.1') {
-        throw 'Configure the public URL and environment first using -Configure'
-    }
+    Write-Host 'STEP 3: Installation root' -ForegroundColor Cyan
     Assert-ConfigIsolation $config $Environment
     Show-Preflight $config $Environment -RequireReady
-    Write-Host 'STEP 4: Database and secrets' -ForegroundColor Cyan
+    if (-not $config.FrontendPublicUrl -or $config.FrontendPublicUrl -match 'localhost|127\.0\.0\.1') {
+        $config.FrontendPublicUrl = "http://$([System.Net.Dns]::GetHostName()):$($config.CaddyPort)"
+    }
+    if ($config.FrontendPublicUrl -notmatch '^https?://[^/]+$' -or $config.FrontendPublicUrl -match 'localhost|127\.0\.0\.1') { throw 'Invalid public URL; use the optional configuration menu to correct it' }
+    Write-Host 'STEP 4: Confirm database and secrets' -ForegroundColor Cyan
+    Write-Host "Secrets file: $secretsPath (values hidden)"
     if (-not $NonInteractive) {
         $editSecrets = Read-Host 'Update saved database and secrets? (y/N; missing values are prompted automatically)'
         Initialize-DeploymentSecrets $secretsPath $Environment -Edit:($editSecrets -eq 'y')
     } else {
         Initialize-DeploymentSecrets $secretsPath $Environment -NoPrompt
     }
-    Write-Host 'STEP 5: Confirm deployment' -ForegroundColor Cyan
+    $review = Get-Content $secretsPath -Raw | ConvertFrom-Json
+    $selected = if ($review.PSObject.Properties[$Environment]) { $review.PSObject.Properties[$Environment].Value } else { $review }
     Write-Host "Environment: $Environment"
-    Write-Host "Configuration: $configPath"
-    Write-Host "Secrets file: $secretsPath (values hidden)"
     Write-Host "Install root: $($config.InstallRoot)"
     Write-Host "Public URL: $($config.FrontendPublicUrl)"
+    Write-Host "Database host: $($selected.db.host):$($selected.db.port)"
+    Write-Host "Database name: $($selected.db.name)"
+    Write-Host "Database user: $($selected.db.user)"
+    Write-Host 'Database password and signing keys: hidden'
     if (-not $NonInteractive) {
-        $confirm = Read-Host 'Continue installation / update? (y/N)'
-        if ($confirm -ne 'y') { Write-Host 'Cancelled. No application or service changes made. Saved settings retained.'; return }
+        $confirm = Read-Host 'Confirm these settings and continue installation? (y/N)'
+        if ($confirm -ne 'y') { Write-Host 'Cancelled. No application or service changes made. Saved secrets retained.'; return }
     }
-    Write-Host 'STEP 6: Install / Update' -ForegroundColor Cyan
+    Write-Host 'STEP 5: Install / Update' -ForegroundColor Cyan
 }
 $sourceRoot = Split-Path $here -Parent
 if ($Environment -eq 'development') { $sourceRoot = Join-Path $sourceRoot 'ess-ta-development-source' }
