@@ -2,14 +2,18 @@
 
 Four Servy services: frontend (Node static SPA server), backend (FastAPI), report worker, Caddy. Ports: frontend 3212, backend 8212, Caddy HTTP 9092, Caddy admin 2022. All except Caddy HTTP bind to loopback. API and uploads requests are forwarded unchanged to FastAPI. Frontend uses VITE_API_BASE_URL=same-origin; use the Caddy URL in browsers.
 
-Prerequisites: elevated Windows PowerShell 5.1, Git, Python, Node/npm, Servy CLI, internet for dependencies and Caddy download, prepared external MySQL schema. The script clones/fast-forwards clean source checkouts in the parent directory. No GitSync option. Set FrontendPublicUrl or enter it at deployment. For development use a separate install root, storage path, database and ports.
+Prerequisites: elevated Windows PowerShell 5.1, Git, Python, Node/npm, Servy CLI, internet for dependencies and Caddy download, prepared external MySQL schema. The script clones/fast-forwards clean production source checkouts in the parent directory; development uses a separate ess-ta-development-source subdirectory. No GitSync option. Set FrontendPublicUrl or enter it at deployment. For development use a separate install root, storage path, database and ports.
 
-Copy deploy.secrets.example.json to deploy.secrets.json only if it does not exist. Fill in database credentials and unique random keys; keep existing keys on upgrades. SMTP credentials are optional if unused. No frontend credentials are required. Never commit secrets. Back up the database and images before deployment.
+Select production.config.json or development.config.json by passing -Environment production or -Environment development. Production is the default. Copy deploy.secrets.example.json to production.secrets.json or development.secrets.json only if the corresponding file does not exist. Existing deploy.secrets.json remains a production-only fallback. Development must use a separate database and keys. Fill in database credentials and unique random keys; keep existing keys on upgrades. SMTP credentials are optional if unused. No frontend credentials are required. Never commit secrets. Back up the database and images before deployment.
 
 ```powershell
-.\deploy.ps1 -DryRun
-.\deploy.ps1
-.\deploy.ps1 -Status
+.\deploy.ps1 -Environment production -DryRun
+.\deploy.ps1 -Environment production
+.\deploy.ps1 -Environment production -Status
+
+.\deploy.ps1 -Environment development -DryRun
+.\deploy.ps1 -Environment development
+.\deploy.ps1 -Environment development -Status
 ```
 
 Persistent images: InstallRoot\uploads is a junction to MediaStoragePath (default InstallRoot\at_image); existing /uploads URLs remain unchanged. Existing conflicting directories require manual reconciliation. Exports remain in InstallRoot\exports. Frontend logs are in InstallRoot\logs\frontend. The installer builds the candidate before stopping services, recreates Python venv at the final path, backs up the unified script, runtime configuration and app folders, and attempts rollback on failure. Existing unified service registrations are retained. Legacy four-runner registrations are rejected before deployment; back up data, stop and unregister the old ESS TA services with Servy, and archive the old runner files outside InstallRoot before switching. Do not remove application folders or images. DryRun is a plan, not a runtime test or port availability check.
@@ -19,3 +23,5 @@ Windows/Servy integration and complete MySQL schedule compatibility must be test
 ## Unified service entry point
 
 The installer copies itself to InstallRoot\deploy.ps1 and writes a non-secret runtime.config.json. Servy starts the same installed script with -Mode Frontend, Backend, Worker or Caddy. Run deployment and status commands from the source deployment directory. The generated Node server and Caddyfile are still required application files, not extra PowerShell runners.
+
+Development defaults: frontend 3213, backend 8213, Caddy HTTP 9093, Caddy admin 2023, install root C:\ESS\Ess_TA_DEV. Verify these ports and the database are isolated before deploying. Existing production configuration defaults are preserved; restore any local production URL or path customization in production.config.json before deploying.
