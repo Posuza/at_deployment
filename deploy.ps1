@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
 param([switch]$DryRun, [switch]$Status, [switch]$Configure, [switch]$ConfigureSecrets, [switch]$NonInteractive,
-    [ValidateSet('production','development')][string]$Environment = 'production',
+    [ValidateSet('production','development')][string]$Environment,
     [ValidateSet('Deploy','Frontend','Backend','Caddy')][string]$Mode = 'Deploy')
 
 $ErrorActionPreference = 'Stop'
@@ -67,80 +67,34 @@ function Save-LocalJson($path, $value) {
     try { Move-Item -LiteralPath $tmp -Destination $path -Force }
     finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } }
 }
-function Get-DefaultConfig([string]$envName) {
-    $dev = $envName -eq 'development'
-    $offset = if ($dev) { 1 } else { 0 }
-    $root = if ($dev) { 'C:\ESS\Ess_TA_DEV' } else { 'C:\ESS\ess_ta' }
-    $branch = if ($dev) { 'development' } else { 'main' }
-    return [pscustomobject]@{
-        Environment=$envName; FrontendRepo='https://github.com/Posuza/ESS_AT_FRONTEND.git'; FrontendBranch=$branch
-        BackendRepo='https://github.com/Posuza/ESS_AT_BACKEND.git'; BackendBranch=$branch
-        FrontendPort=(3212+$offset); BackendPort=(8212+$offset); CaddyPort=(9092+$offset); CaddyAdminPort=(2022+$offset)
-        ApiPrefix='/api'; DatabaseName="REPLACE_$($envName.ToUpper())_DB_NAME"; FrontendPublicUrl=$null; MediaStoragePath=(Join-Path $root 'at_image'); InstallRoot=$root
-    }
-}
-function Get-DeploymentConfigDocument {
+function Get-DeploymentConfig {
     $path = Join-Path $PSScriptRoot 'deploy.config.json'
-    $example = Join-Path $PSScriptRoot 'deploy.config.example.json'
-    $doc = if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path -Raw | ConvertFrom-Json } elseif (Test-Path -LiteralPath $example) { Get-Content -LiteralPath $example -Raw | ConvertFrom-Json } else { [pscustomobject]@{production=(Get-DefaultConfig 'production');development=(Get-DefaultConfig 'development')} }
-    foreach ($name in @('production','development')) {
-        $property = $doc.PSObject.Properties[$name]
-        if (-not $property -or -not $property.Value -or $property.Value.Environment -ne $name) { throw "Missing or invalid $name section in deploy.config.json" }
+    if (-not (Test-Path -LiteralPath $path)) { throw 'Missing deploy.config.json; copy one object from the example first' }
+    $cfg = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    if ($cfg.PSObject.Properties['production'] -or $cfg.PSObject.Properties['development']) { throw 'Old nested config: back it up and retain only the desired environment object as deploy.config.json' }
+    if ($cfg.Environment -notin @('production','development')) { throw 'Set Environment to production or development in deploy.config.json' }
+    foreach ($key in @('FrontendRepo','FrontendBranch','BackendRepo','BackendBranch','InstallRoot','MediaStoragePath','ApiPrefix','FrontendPort','BackendPort','CaddyPort','CaddyAdminPort','DatabaseName','FrontendPublicUrl')) {
+        if (-not $cfg.PSObject.Properties[$key]) { throw "Missing configuration property: $key" }
+        if ($key -notin @('FrontendPublicUrl','DatabaseName') -and -not [string]$cfg.$key) { throw "Missing configuration value: $key" }
     }
-    return $doc
+    return $cfg
 }
-function Get-DeploymentConfig([string]$envName) {
-    $doc = Get-DeploymentConfigDocument
-    return $doc.PSObject.Properties[$envName].Value
+function Save-DeploymentConfig($cfg) {
+    Save-LocalJson (Join-Path $PSScriptRoot 'deploy.config.json') $cfg
 }
-function Save-DeploymentConfig($cfg, [string]$envName) {
-    $doc = Get-DeploymentConfigDocument
-    $doc.PSObject.Properties[$envName].Value = $cfg
-    Save-LocalJson (Join-Path $PSScriptRoot 'deploy.config.json') $doc
-}
-function Assert-ConfigIsolation($candidate, [string]$envName) {
-    $other = if ($envName -eq 'production') { 'development' } else { 'production' }
-    $otherConfig = Get-DeploymentConfig $other
-    foreach ($key in @('InstallRoot','MediaStoragePath')) {
-        foreach ($otherKey in @('InstallRoot','MediaStoragePath')) {
-            $a = [IO.Path]::GetFullPath([string]$candidate.$key).TrimEnd('\')
-            $b = [IO.Path]::GetFullPath([string]$otherConfig.$otherKey).TrimEnd('\')
-            if ($a -eq $b -or $a.StartsWith($b+'\',[StringComparison]::OrdinalIgnoreCase) -or $b.StartsWith($a+'\',[StringComparison]::OrdinalIgnoreCase)) { throw "Environment paths overlap: $key / $otherKey" }
-        }
-    }
+function Assert-ConfigIsolation($candidate) {
     $keys = @('FrontendPort','BackendPort','CaddyPort','CaddyAdminPort')
     $ports = @($keys | ForEach-Object { [int]$candidate.$_ })
-    $otherPorts = @($keys | ForEach-Object { [int]$otherConfig.$_ })
-    if (@($ports | Select-Object -Unique).Count -ne 4 -or @($ports | Where-Object { $_ -lt 1 -or $_ -gt 65535 -or $otherPorts -contains $_ }).Count -gt 0) { throw 'Ports must be valid, distinct and separate from the other environment' }
+    if (@($ports | Select-Object -Unique).Count -ne 4 -or @($ports | Where-Object { $_ -lt 1 -or $_ -gt 65535 }).Count -gt 0) { throw 'Ports must be valid and distinct' }
+    $root = [IO.Path]::GetFullPath([string]$candidate.InstallRoot).TrimEnd('\')
+    $media = [IO.Path]::GetFullPath([string]$candidate.MediaStoragePath).TrimEnd('\')
+    if ($root -eq $media -or $root.StartsWith($media+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Image storage cannot contain the installation root' }
+    $otherPrefix = if ($candidate.Environment -eq 'development') { 'ess-ta' } else { 'ess-ta-dev' }
+    if (@(Get-Service -Name @("$otherPrefix-backend","$otherPrefix-frontend","$otherPrefix-caddy","$otherPrefix-report-worker") -ErrorAction SilentlyContinue).Count) { throw 'Other attendance environment services exist on this machine. Back up and reconcile the existing installation before changing environments.' }
 }
-function Select-AttendanceInstallDrive($cfg, [string]$envName, [switch]$NoPrompt) {
-    $available = @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[A-Z]$' -and (Test-Path "$($_.Name):\") } | ForEach-Object { $_.Name.ToUpper() } | Sort-Object)
-    if (-not $available.Count) { throw 'No valid installation drive found' }
-    $oldRoot = [IO.Path]::GetFullPath([string]$cfg.InstallRoot).TrimEnd('\')
-    $current = [IO.Path]::GetPathRoot($oldRoot).TrimEnd('\').TrimEnd(':')
-    $choice = $current
-    if (-not $NoPrompt) {
-        Write-Host "Available drives: $($available -join ', ')"
-        $entered = Read-Host "Install drive [$current] (Q to cancel)"
-        if ($entered -eq 'q') { return $false }
-        if (-not [string]::IsNullOrWhiteSpace($entered)) { $choice = $entered.Trim().ToUpper().TrimEnd('\').TrimEnd(':') }
-    }
-    if ($choice -notin $available) { throw "Invalid drive: $choice. Available: $($available -join ', ')" }
-    $folder = if ($envName -eq 'development') { 'Ess_TA_DEV' } else { 'ess_ta' }
-    if ($choice -ne $current) {
-        $prefix = if ($envName -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
-        $existing = @(Get-Service -Name @("$prefix-backend","$prefix-report-worker","$prefix-frontend","$prefix-caddy") -ErrorAction SilentlyContinue)
-        if ($existing.Count -or (Test-Path (Join-Path $oldRoot 'runtime.config.json')) -or (Test-Path (Join-Path $oldRoot 'uploads')) -or (Test-Path (Join-Path $oldRoot 'at_image'))) { throw 'Existing installation or image storage detected. Changing drives requires manual migration; no files moved.' }
-        $newRoot = Join-Path ($choice + ':\') "ESS\$folder"
-        if ([IO.Path]::GetFullPath([string]$cfg.MediaStoragePath).TrimEnd('\') -eq (Join-Path $oldRoot 'at_image')) { $cfg.MediaStoragePath = Join-Path $newRoot 'at_image' }
-        $cfg.InstallRoot = $newRoot
-    }
-    Write-Host "Install path: $($cfg.InstallRoot)" -ForegroundColor Green
-    return $true
-}
-
 function Edit-DeploymentConfig($cfg, [string]$path, [string]$envName) {
     Write-Host "Configure $envName (Enter keeps current values)" -ForegroundColor Cyan
+    foreach ($key in @('FrontendRepo','FrontendBranch','BackendRepo','BackendBranch','DatabaseName')) { $cfg.$key = Read-Setting $key ([string]$cfg.$key) -Required }
     $oldRoot = [string]$cfg.InstallRoot
     $cfg.InstallRoot = Read-Setting 'Install root' $oldRoot -Required
     $defaultMedia = [string]$cfg.MediaStoragePath
@@ -151,20 +105,20 @@ function Edit-DeploymentConfig($cfg, [string]$path, [string]$envName) {
     if (-not $origin -or $origin -match 'localhost|127\.0\.0\.1') { $origin = "http://$([System.Net.Dns]::GetHostName()):$($cfg.CaddyPort)" }
     $cfg.FrontendPublicUrl = (Read-Setting 'Public browser URL' $origin -Required).TrimEnd('/')
     if ($cfg.FrontendPublicUrl -notmatch '^https?://[^/]+$' -or $cfg.FrontendPublicUrl -match 'localhost|127\.0\.0\.1') { throw 'Enter a browser reachable server origin (not localhost)' }
-    Assert-ConfigIsolation $cfg $envName
-    Save-DeploymentConfig $cfg $envName
+    Assert-ConfigIsolation $cfg
+    Save-DeploymentConfig $cfg
     Write-Host "Configuration saved: $path" -ForegroundColor Green
 }
 function Initialize-DeploymentSecrets([string]$path, [string]$envName, [switch]$Edit, [switch]$NoPrompt) {
-    $example = Get-Content (Join-Path $PSScriptRoot 'deploy.secrets.example.json') -Raw | ConvertFrom-Json
-    $section = if (Test-Path $path) { Get-Content $path -Raw | ConvertFrom-Json } else { $example }
+    if (-not (Test-Path -LiteralPath $path)) { throw 'Missing deploy.secrets.json; copy the secrets example first' }
+    $section = Get-Content $path -Raw | ConvertFrom-Json
     if ($section.PSObject.Properties['production'] -or $section.PSObject.Properties['development']) { throw 'Old nested secrets format detected. Copy your chosen credentials into the new flat deploy.secrets.json structure; original file has not been changed.' }
     $valid = $section -and $section.db -and ([string]$section.JwtSecretKey).Length -ge 32 -and ([string]$section.ReportExportQueueKey).Length -ge 16 -and $section.JwtSecretKey -notmatch '^REPLACE_' -and $section.ReportExportQueueKey -notmatch '^REPLACE_' -and [int]$section.db.port -ge 1 -and [int]$section.db.port -le 65535
     if ($valid) { foreach ($key in @('host','user','password')) { if (-not $section.db.$key -or $section.db.$key -match '^REPLACE_') { $valid = $false } } }
     if ($valid -and -not $Edit) { return }
     if ($NoPrompt) { throw "Missing or incomplete $envName credentials in deploy.secrets.json; run with -ConfigureSecrets first" }
-    if (-not $section) { $section = $example }
-    if (-not $section.db) { $section | Add-Member -NotePropertyName db -NotePropertyValue $example.db -Force }
+    if (-not $section) { throw 'Invalid deploy.secrets.json' }
+    if (-not $section.db) { $section | Add-Member -NotePropertyName db -NotePropertyValue ([pscustomobject]@{host='';port=3306;user='';password=''}) -Force }
     Write-Host "Configure $envName database and secrets (Enter keeps saved values)" -ForegroundColor Cyan
     foreach ($key in @('host','port','user')) {
         $old = [string]$section.db.$key
@@ -231,11 +185,11 @@ function Show-Preflight($cfg, [string]$envName, [switch]$RequireReady) {
 }
 
 function Show-DeploymentMenu([string]$initialEnvironment) {
-    $chosen = $initialEnvironment
     while ($true) {
+        $summary = Get-DeploymentConfig
+        $chosen = [string]$summary.Environment
         Write-Host ''
         Write-Host "ESS Attendance Deployment [$chosen]" -ForegroundColor Cyan
-        $summary = Get-DeploymentConfig $chosen
         Write-Host "Install root: $($summary.InstallRoot)"
         Write-Host "Public URL: $($summary.FrontendPublicUrl)"
         Write-Host '1. Install / Update'
@@ -246,7 +200,7 @@ function Show-DeploymentMenu([string]$initialEnvironment) {
         Write-Host '6. Stop services'
         Write-Host '7. Restart services'
         Write-Host '8. Dry run'
-        Write-Host '9. Switch environment'
+        Write-Host '9. Open active configuration (edit Environment and values)'
         Write-Host '10. Check prerequisites and installation status'
         Write-Host 'Q. Exit'
         $choice = Read-Host 'Select option'
@@ -258,7 +212,7 @@ function Show-DeploymentMenu([string]$initialEnvironment) {
                 '3' { Invoke-MenuChild $chosen @('-ConfigureSecrets') }
                 '4' { Invoke-MenuChild $chosen @('-Status') }
                 '8' { Invoke-MenuChild $chosen @('-DryRun') }
-                '9' { $chosen = if ($chosen -eq 'production') { 'development' } else { 'production' } }
+                '9' { Start-Process notepad.exe -ArgumentList ('"' + (Join-Path $PSScriptRoot 'deploy.config.json') + '"') -Wait }
                 { $_ -in @('5','6','7') } {
                     $prefix = if ($chosen -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
                     $names = @("$prefix-backend","$prefix-frontend","$prefix-caddy")
@@ -272,26 +226,20 @@ function Show-DeploymentMenu([string]$initialEnvironment) {
         } catch { Write-Warning $_.Exception.Message }
     }
 }
-if (-not $PSBoundParameters.ContainsKey('Environment') -and -not ($DryRun -or $Status -or $Configure -or $ConfigureSecrets -or $NonInteractive)) {
-    Test-SystemPrerequisites
-    Write-Host 'STEP 2: Select environment' -ForegroundColor Cyan
-    $selection = Read-Host 'Environment: 1. Production  2. Development [2] (Q to exit)'
-    if ($selection -eq 'q') { return }
-    if ($selection -notin @('','1','2')) { throw 'Select 1 or 2' }
-    $chosen = if ($selection -eq '1') { 'production' } else { 'development' }
-    $initial = Get-DeploymentConfig $chosen
-    Show-Preflight $initial $chosen
-    Show-DeploymentMenu $chosen
-    return
-}
-
 $here = $PSScriptRoot
 $configPath = Join-Path $here 'deploy.config.json'
 $secretsPath = Join-Path $here 'deploy.secrets.json'
-$config = Get-DeploymentConfig $Environment
-if ($config.Environment -ne $Environment) { throw 'Configuration environment mismatch' }
-$expectedBranch = if ($Environment -eq 'production') { 'main' } else { 'development' }
-if ($config.FrontendBranch -ne $expectedBranch -or $config.BackendBranch -ne $expectedBranch) { throw "Both source branches must be $expectedBranch for $Environment" }
+$config = Get-DeploymentConfig
+$explicitEnvironment = $PSBoundParameters.ContainsKey('Environment')
+if ($explicitEnvironment -and $Environment -ne $config.Environment) { throw 'Environment argument does not match deploy.config.json; edit the configuration first' }
+$Environment = [string]$config.Environment
+if (-not $explicitEnvironment -and -not ($DryRun -or $Status -or $Configure -or $ConfigureSecrets -or $NonInteractive)) {
+    Test-SystemPrerequisites
+    Show-Preflight $config $Environment
+    Show-DeploymentMenu $Environment
+    return
+}
+
 if (($DryRun -or $Status) -and ($Configure -or $ConfigureSecrets)) { throw 'Do not combine configuration changes with DryRun or Status' }
 if ($NonInteractive -and ($Configure -or $ConfigureSecrets)) { throw 'Configuration requires interactive input' }
 if ($Configure) { Edit-DeploymentConfig $config $configPath $Environment; return }
@@ -300,8 +248,8 @@ if (-not ($DryRun -or $Status)) {
     Test-SystemPrerequisites
     Write-Host "STEP 2: Environment selected: $Environment" -ForegroundColor Cyan
     Write-Host 'STEP 3: Installation root' -ForegroundColor Cyan
-    if (-not (Select-AttendanceInstallDrive $config $Environment -NoPrompt:$NonInteractive)) { Write-Host 'Cancelled.'; return }
-    Assert-ConfigIsolation $config $Environment
+    Write-Host "Install path from configuration: $($config.InstallRoot)"
+    Assert-ConfigIsolation $config
     Show-Preflight $config $Environment -RequireReady
     if (-not $config.FrontendPublicUrl -or $config.FrontendPublicUrl -match 'localhost|127\.0\.0\.1') {
         $config.FrontendPublicUrl = "http://$([System.Net.Dns]::GetHostName()):$($config.CaddyPort)"
@@ -323,9 +271,6 @@ if (-not ($DryRun -or $Status)) {
         $dbName = Read-Setting "Database name for $Environment" '' -Required
         $config | Add-Member -NotePropertyName DatabaseName -NotePropertyValue $dbName -Force
     }
-    $otherEnvironment = if ($Environment -eq 'production') { 'development' } else { 'production' }
-    $otherConfig = Get-DeploymentConfig $otherEnvironment
-    if ($dbName -eq [string]$otherConfig.DatabaseName) { throw 'Production and development database names must differ' }
     Write-Host "Environment: $Environment"
     Write-Host "Install root: $($config.InstallRoot)"
     Write-Host "Public URL: $($config.FrontendPublicUrl)"
@@ -337,7 +282,7 @@ if (-not ($DryRun -or $Status)) {
         $confirm = Read-Host 'Confirm these settings and continue installation? (y/N)'
         if ($confirm -ne 'y') { Write-Host 'Cancelled. No application or service changes made. Saved secrets retained.'; return }
     }
-    if (-not $NonInteractive) { Save-DeploymentConfig $config $Environment }
+    if (-not $NonInteractive) { Save-DeploymentConfig $config }
     Write-Host 'STEP 5: Install / Update' -ForegroundColor Cyan
 }
 $sourceRoot = Split-Path $here -Parent
@@ -534,15 +479,7 @@ Assert-Exit 'Validate Caddy executable'
 Copy-Source $backendSource $backendStage
 Copy-Source $frontendSource $frontendStage
 
-# Keep production signing keys unchanged; derive a distinct development key from the shared value.
-function Get-EnvironmentKey([string]$value, [string]$purpose) {
-    if ($Environment -eq 'production') { return $value }
-    $hmac = New-Object System.Security.Cryptography.HMACSHA256
-    try {
-        $hmac.Key = [Text.Encoding]::UTF8.GetBytes($value)
-        return [Convert]::ToBase64String($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes("ess-ta-development:$purpose")))
-    } finally { $hmac.Dispose() }
-}
+# Use the signing keys from the active secrets file without environment-specific derivation.
 $envLines = @(
     "APP_ENV=$environmentName",
     'APP_HOST=127.0.0.1',
@@ -556,14 +493,14 @@ $envLines = @(
     (Dotenv-Line 'DB_PASSWORD' ([string]$secrets.db.password)),
     (Dotenv-Line 'FRONTEND_ORIGIN' ([string]$config.FrontendPublicUrl)),
     (Dotenv-Line 'FRONTEND_URL' ([string]$config.FrontendPublicUrl)),
-    (Dotenv-Line 'JWT_SECRET_KEY' (Get-EnvironmentKey ([string]$secrets.JwtSecretKey) 'jwt')),
+    (Dotenv-Line 'JWT_SECRET_KEY' ([string]$secrets.JwtSecretKey)),
     (Dotenv-Line 'SMTP_HOST' ([string]$secrets.SmtpHost)),
     "SMTP_PORT=$([int]$secrets.SmtpPort)",
     (Dotenv-Line 'SMTP_USER' ([string]$secrets.SmtpUser)),
     (Dotenv-Line 'SMTP_PASS' ([string]$secrets.SmtpPassword)),
     (Dotenv-Line 'EMAIL_FROM' ([string]$secrets.EmailFrom)),
     (Dotenv-Line 'REPORT_EXPORT_ROOT' (Join-Path $installRoot 'exports')),
-    (Dotenv-Line 'REPORT_EXPORT_QUEUE_KEY' (Get-EnvironmentKey ([string]$secrets.ReportExportQueueKey) 'queue'))
+    (Dotenv-Line 'REPORT_EXPORT_QUEUE_KEY' ([string]$secrets.ReportExportQueueKey))
 )
 Write-Utf8 (Join-Path $backendStage '.env') ($envLines -join "`n")
 Write-Utf8 (Join-Path $frontendStage '.env.production') "VITE_API_BASE_URL=same-origin`n"

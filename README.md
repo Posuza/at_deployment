@@ -4,16 +4,12 @@ Three Servy services: frontend (Node static SPA server), backend (FastAPI), Cadd
 
 Prerequisites: elevated Windows PowerShell 5.1, Git, Python, Node/npm, Servy CLI, internet for dependencies and Caddy download, prepared external MySQL schema. The script clones/fast-forwards clean production source checkouts in the parent directory; development uses a separate ess-ta-development-source subdirectory. No GitSync option. Set FrontendPublicUrl or enter it at deployment. For development use a separate install root, storage path, database and ports.
 
-Edit the included deploy.config.json, which contains production and development sections. The installer selects the section using the interactive menu or -Environment production / -Environment development. deploy.config.example.json is the reference template. Edit the included deploy.secrets.json with your own database connection credentials and optional SMTP settings. Both environments use the same flat credentials structure; set DatabaseName separately in the two sections of deploy.config.json. The names must differ. Existing production signing keys are preserved; development keys are derived separately. The example file is a reference. If migrating from the previous nested format, back up your local secrets file, then transfer the chosen shared credentials to the flat structure and database names to the respective sections of deploy.config.json. Never commit actual credentials.
+Edit the single flat `deploy.config.json` and `deploy.secrets.json`. Copy only one complete object from `deploy.config.example.json` (a copy/paste reference, not parseable JSON). The active `Environment` and all repository, branch, port, path and database values come from the active config. The secrets file supplies the database connection and signing keys directly. Never commit real credentials.
 
 ```powershell
-.\deploy.ps1 -Environment production -DryRun
-.\deploy.ps1 -Environment production
-.\deploy.ps1 -Environment production -Status
-
-.\deploy.ps1 -Environment development -DryRun
-.\deploy.ps1 -Environment development
-.\deploy.ps1 -Environment development -Status
+.\deploy.ps1 -DryRun
+.\deploy.ps1
+.\deploy.ps1 -Status
 ```
 
 Persistent images: InstallRoot\uploads is a junction to MediaStoragePath (default InstallRoot\at_image); existing /uploads URLs remain unchanged. Existing conflicting directories require manual reconciliation. Exports remain in InstallRoot\exports. Frontend logs are in InstallRoot\logs\frontend. The installer builds the candidate before stopping services, recreates Python venv at the final path, backs up the unified script, runtime configuration and app folders, and attempts rollback on failure. Existing unified service registrations are retained. Legacy four-runner registrations are rejected before deployment; back up data, stop and unregister the old ESS TA services with Servy, and archive the old runner files outside InstallRoot before switching. Do not remove application folders or images. DryRun is a plan, not a runtime test or port availability check.
@@ -28,14 +24,13 @@ Development defaults: frontend 3213, backend 8213, Caddy HTTP 9093, Caddy admin 
 
 ## Interactive installation
 
-Run`.\deploy.ps1` from elevated Windows PowerShell (without arguments). Select production or development, then Install / Update. Missing configuration and credentials are collected automatically and saved locally. Existing valid credentials and generated keys are retained. Password prompts are masked. Use menu options 2 and 3 to edit configuration and credentials. Menu options 4–7 show status, start, stop or restart only the selected environment's three services. Option 8 is a dry run; option 9 switches environments. Automatic rollback on a failed deployment is retained; manual rollback of a successful deployment is not provided.
-
-Direct commands:`.\deploy.ps1 -Environment development -Configure` or`.\deploy.ps1 -Environment development -ConfigureSecrets`. Use` -NonInteractive` on direct deployment to fail rather than prompt for missing values. DryRun and Status do not initialize files. Configuration edits modify the tracked deploy.config.json locally; keep those edits when updating the source checkout. Never commit credentials. Separate database names, signing keys, install roots, image storage and port sets are required. External port conflicts and database aliases still need administrator verification.
+Run `.\deploy.ps1` in elevated Windows PowerShell. The menu reads the active environment from the config. Select Install / Update, configuration, secrets, status, start, stop, restart, dry run, or open the active configuration. An optional `-Environment` argument is a compatibility assertion only; it must match the file. Use `-NonInteractive` for unattended deployment with completed settings. Missing keys may be generated and saved by interactive secrets setup. No alternate environment is loaded. The installer retains its automatic failure rollback; no database migration is performed.
 
 ## Files to edit
 
-- `deploy.config.json`: actual editable configuration for both environments. Set each database name, public URL, ports and installation path as needed.
-- `deploy.secrets.json`: actual editable shared credentials (placeholder values are included in Git).
-- `deploy.config.example.json` and `deploy.secrets.example.json`: reference templates; no edits required.
+- `deploy.config.json`: one active, valid JSON object. Default template is production. For development, copy the development example instead and supply the appropriate values.
+- `deploy.secrets.json`: one active flat secrets object. Keep it private; use distinct signing keys for distinct installations. Existing development installations previously used derived keys; preserve their effective keys in the active secrets file if retaining sessions is required.
+- `deploy.config.example.json`: two commented copy/paste reference objects; deliberately not valid standalone JSON. Never parsed by the installer.
+- `deploy.secrets.example.json`: reference only.
 
-If upgrading from the two older environment config files, back them up before pulling and transfer local customizations to the matching sections in deploy.config.json. The installer saves only the selected environment section, retaining the other section.
+Back up existing local configuration and secrets before pulling. For migration from nested config, retain just the selected environment object, without its outer wrapper. Changing environments does not migrate or remove existing services; the installer refuses installation when other-environment services are registered. Verify database, ports, paths and backups before deployment. Do not use the same database for unrelated environments.

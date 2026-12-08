@@ -1,5 +1,5 @@
+// Production: copy only this object into deploy.config.json if deploying production.
 {
-  "production": {
     "Environment": "production",
     "FrontendRepo": "https://github.com/Posuza/ESS_AT_FRONTEND.git",
     "FrontendBranch": "main",
@@ -14,8 +14,10 @@
     "MediaStoragePath": "C:\\ESS\\ess_ta\\at_image",
     "InstallRoot": "C:\\ESS\\ess_ta",
     "DatabaseName": "REPLACE_PRODUCTION_DB_NAME"
-  },
-  "development": {
+}
+
+// Development: copy only this object into deploy.config.json if deploying development.
+{
     "Environment": "development",
     "FrontendRepo": "https://github.com/Posuza/ESS_AT_FRONTEND.git",
     "FrontendBranch": "development",
@@ -30,5 +32,4 @@
     "MediaStoragePath": "C:\\ESS\\Ess_TA_DEV\\at_image",
     "InstallRoot": "C:\\ESS\\Ess_TA_DEV",
     "DatabaseName": "REPLACE_DEVELOPMENT_DB_NAME"
-  }
 }
