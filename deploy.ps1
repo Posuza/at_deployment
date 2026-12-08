@@ -856,7 +856,7 @@ $frontendSource = Join-Path $sourceRoot 'frontend'
 $backend = Join-Path $installRoot 'backend'
 $frontend = Join-Path $installRoot 'frontend'
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$staging = Join-Path $installRoot "staging-$stamp"
+$staging = Join-Path $installRoot ("staging-" + $stamp + "-" + [guid]::NewGuid().ToString("N"))
 $backup = Join-Path $installRoot ("recovery-" + $stamp + "-" + [guid]::NewGuid().ToString("N"))
 $backendStage = Join-Path $staging 'backend'
 $frontendStage = Join-Path $staging 'frontend'
@@ -1079,7 +1079,11 @@ Write-Success "Frontend commit: $frontendCommit"
 Assert-Path (Join-Path $backendSource 'requirements.txt') 'Python requirements'
 Assert-Path (Join-Path $frontendSource 'package-lock.json') 'npm lockfile'
 
-New-Item -ItemType Directory -Path $installRoot, (Join-Path $installRoot 'caddy'), (Join-Path $installRoot 'exports'), $staging -Force | Out-Null
+ $swapStarted = $false
+try {
+New-Item -ItemType Directory -Path $installRoot, (Join-Path $installRoot 'caddy'), (Join-Path $installRoot 'exports') -Force | Out-Null
+New-Item -ItemType Directory -Path $staging -ErrorAction Stop | Out-Null
+$ownedStaging = $true
 Write-Step 'Checking existing Caddy executable'
 $caddyValid = $false
 if (Test-Path -LiteralPath $caddyExe) {
@@ -1341,7 +1345,6 @@ if (-not $changedItems.Count -and -not $services.Count -and -not $rollbackTarget
     foreach ($url in $healthUrls) { Wait-Health $url }
     Write-Success "Everything is already current: $($priorState.current.versionName). No new deployment version created."
     Write-DeployLog 'END' 'No component or configuration changes.'
-    Remove-InstallTreeSafely $staging
     return
 }
 Write-Host " Components/files changing: $($changedItems -join ', ')"
@@ -1495,9 +1498,22 @@ try {
     } else { Write-Warning 'First installation failed; no prior successful version exists.'; $recoveryVerified = $true }
     throw $failure
 } finally {
-    if (Test-Path -LiteralPath $staging) { try { Remove-InstallTreeSafely $staging } catch { Write-Warning "Staging cleanup failed: $staging" } }
     if ($recoveryVerified -and (Test-Path -LiteralPath $backup)) {
         try { Remove-InstallTreeSafely $backup; Write-Host '    [OK] Temporary recovery files removed.' -ForegroundColor Green }
         catch { Write-Warning "Temporary recovery cleanup failed: $backup" }
     } elseif (Test-Path -LiteralPath $backup) { Write-Warning "Recovery files retained because recovery was not verified: $backup" }
+}
+} catch {
+    if (-not $swapStarted) {
+        Write-Warning 'Candidate preparation failed before service activation. Existing application and deployment version unchanged; no rollback required.'
+        Write-DeployLog 'WARN' 'Candidate rejected before service activation.'
+    }
+    throw
+} finally {
+    if ($ownedStaging -and (Test-Path -LiteralPath $staging)) {
+        try {
+            Remove-InstallTreeSafely $staging
+            Write-Host '    [OK] Temporary staging files removed.' -ForegroundColor Green
+        } catch { Write-Warning "Staging cleanup failed: $staging" }
+    }
 }
