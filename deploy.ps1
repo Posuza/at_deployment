@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
-param([switch]$DryRun, [switch]$Status, [switch]$Configure, [switch]$ConfigureSecrets, [switch]$NonInteractive, [switch]$DriveConfirmed,
+param([switch]$DryRun, [switch]$Status, [switch]$Configure, [switch]$ConfigureSecrets, [switch]$NonInteractive, [switch]$DriveConfirmed, [switch]$Rollback,
     [ValidateSet('production','development')][string]$Environment,
     [ValidateSet('Deploy','Frontend','Backend','Caddy')][string]$Mode = 'Deploy')
 
@@ -40,8 +40,44 @@ if ($Mode -ne 'Deploy') {
     exit 1
 }
 
-function Write-Step([string]$message) { Write-Host "`n[*] $message" -ForegroundColor Yellow }
-function Write-Success([string]$message) { Write-Host "    [OK] $message" -ForegroundColor Green }
+function Initialize-DeployLog($cfg) {
+    $dir = Join-Path $cfg.InstallRoot 'logs\deployment'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $script:deployLog = Join-Path $dir ("deployment-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + ".log")
+    Write-DeployLog 'START' "Environment: $($cfg.Environment)"
+    Write-Host "Deployment log: $script:deployLog" -ForegroundColor Gray
+}
+function Write-DeployLog([string]$level,[string]$message) {
+    if ($script:deployLog) {
+        Add-Content -LiteralPath $script:deployLog -Encoding UTF8 -Value ("[{0}] [{1}] {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),$level,$message)
+    }
+}
+function Start-Spinner([string]$message) {
+    if ($NonInteractive -or $DryRun -or [Console]::IsOutputRedirected) { return }
+    Stop-Spinner
+    $script:spinnerPS = [PowerShell]::Create()
+    $null = $script:spinnerPS.AddScript({
+        param($label)
+        $frames = @('|','/','-','\')
+        $i = 0
+        while ($true) {
+            [Console]::Write(("{0}    {1} {2}" -f [char]13,$frames[$i % 4],$label))
+            Start-Sleep -Milliseconds 150
+            $i++
+        }
+    }).AddArgument($message)
+    $script:spinnerAsync = $script:spinnerPS.BeginInvoke()
+}
+function Stop-Spinner {
+    if ($null -eq $script:spinnerPS) { return }
+    try { $script:spinnerPS.Stop() } catch {}
+    try { $script:spinnerPS.Dispose() } catch {}
+    $script:spinnerPS = $null
+    $script:spinnerAsync = $null
+    [Console]::Write(("{0}{1}{0}" -f [char]13,(' ' * 90)))
+}
+function Write-Step([string]$message) { Write-Host ""; Write-Host "[*] $message" -ForegroundColor Yellow; Write-DeployLog 'STEP' $message }
+function Write-Success([string]$message) { Write-Host "    [OK] $message" -ForegroundColor Green; Write-DeployLog 'OK' $message }
 function Read-Setting([string]$label, [string]$current, [switch]$Secret, [switch]$Required) {
     do {
         if ($Secret) {
@@ -246,51 +282,136 @@ function Show-Preflight($cfg, [string]$envName, [switch]$RequireReady) {
     if ($RequireReady -and $missing.Count) { throw "Missing prerequisites: $($missing -join ', '). Install them and retry." }
 }
 
+function Invoke-ManualRollback($cfg) {
+    if ($NonInteractive -or $DryRun -or $Status -or $Configure -or $ConfigureSecrets) { throw 'Rollback requires an interactive standalone operation.' }
+    Assert-ConfigIsolation $cfg
+    $root = [IO.Path]::GetFullPath([string]$cfg.InstallRoot).TrimEnd('\')
+    $statePath = Join-Path $root 'deployment-state.json'
+    if (-not (Test-Path -LiteralPath $statePath)) { throw 'No deployment history available.' }
+    $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+    $versions = @($state.versions)
+    if ($versions.Count -lt 2 -or $state.current.versionName -ne $versions[-1].versionName) { throw 'Rollback requires two recorded successful deployments and consistent history.' }
+    $previous = $versions[-2]
+    $snapshot = [IO.Path]::GetFullPath([string]$state.current.backupPath)
+    if ((Split-Path $snapshot -Parent) -ne $root -or (Split-Path $snapshot -Leaf) -notmatch '^backup-[0-9-]+$') { throw 'Invalid backup path in deployment history.' }
+    $items = @('backend','frontend','Caddyfile','deploy.ps1','runtime.config.json')
+    foreach ($item in $items) {
+        foreach ($base in @($root,$snapshot)) {
+            $p = Join-Path $base $item
+            if (-not (Test-Path -LiteralPath $p)) { throw "Required rollback file missing: $p. Older backups without Caddyfile cannot be restored automatically." }
+            if ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected junction in rollback path: $p" }
+        }
+    }
+    foreach ($base in @($root,$snapshot)) {
+        foreach ($item in @('backend','frontend')) {
+            $p = Join-Path $base $item
+            if (@(Get-ChildItem -LiteralPath $p -Recurse -Force -Attributes ReparsePoint -ErrorAction Stop).Count) { throw "Rollback refused: unexpected links inside $p" }
+        }
+    }
+    $oldRuntime = Get-Content -LiteralPath (Join-Path $snapshot 'runtime.config.json') -Raw | ConvertFrom-Json
+    $liveRuntime = Get-Content -LiteralPath (Join-Path $root 'runtime.config.json') -Raw | ConvertFrom-Json
+    foreach ($key in @('FrontendPort','BackendPort','FrontendOrigin','NodeExe')) {
+        if ([string]$oldRuntime.$key -ne [string]$liveRuntime.$key) { throw "Rollback across runtime configuration changes is not supported: $key" }
+    }
+    $oldCaddy = Get-Content -LiteralPath (Join-Path $snapshot 'Caddyfile') -Raw
+    $liveCaddy = Get-Content -LiteralPath (Join-Path $root 'Caddyfile') -Raw
+    if ($oldCaddy -ne $liveCaddy) { throw 'Rollback across Caddy routing changes requires manual review.' }
+    $liveEnv = Join-Path $root 'backend\.env'
+    $backupEnv = Join-Path $snapshot 'backend\.env'
+    if (-not (Test-Path -LiteralPath $liveEnv) -or -not (Test-Path -LiteralPath $backupEnv)) { throw 'Required backend environment file missing.' }
+    if ((Get-FileHash -LiteralPath $liveEnv).Hash -ne (Get-FileHash -LiteralPath $backupEnv).Hash) { throw 'Backend environment differs from backup; rollback stopped to preserve current database, SMTP and JWT settings.' }
+    $prefix = if ($cfg.Environment -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
+    $names = @("$prefix-backend","$prefix-frontend","$prefix-caddy")
+    foreach ($name in $names) { if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { throw "Required service missing: $name" } }
+    Write-Host "Rollback: $($state.current.versionName) -> $($previous.versionName)"
+    Write-Host 'Database, image storage and exports will not be restored or deleted.'
+    if ((Read-Host 'Continue rollback? (y/N)') -ne 'y') { return }
+    Initialize-DeployLog $cfg
+    $rescue = Join-Path $root ("backup-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+    New-Item -ItemType Directory -Path $rescue -ErrorAction Stop | Out-Null
+    $running = @($names | Where-Object { (Get-Service -Name $_).Status -eq 'Running' })
+    $moved = @()
+    $restored = @()
+    try {
+        Write-Step 'Stopping services for rollback'
+        for ($i=$names.Count-1; $i -ge 0; $i--) { Stop-Service -Name $names[$i] -ErrorAction Stop }
+        foreach ($item in $items) {
+            Move-Item -LiteralPath (Join-Path $root $item) -Destination (Join-Path $rescue $item) -ErrorAction Stop
+            $moved += $item
+            Move-Item -LiteralPath (Join-Path $snapshot $item) -Destination (Join-Path $root $item) -ErrorAction Stop
+            $restored += $item
+        }
+        Write-Step 'Starting restored services and checking health'
+        foreach ($name in $names) { Start-Service -Name $name -ErrorAction Stop }
+        foreach ($url in @("http://127.0.0.1:$($cfg.BackendPort)/health","http://127.0.0.1:$($cfg.FrontendPort)/","http://127.0.0.1:$($cfg.CaddyPort)/api/health","http://127.0.0.1:$($cfg.CaddyPort)/","http://127.0.0.1:$($cfg.CaddyAdminPort)/config/")) {
+            $healthy = $false
+            Start-Spinner 'Waiting for restored service...'
+            try {
+                for ($i=0; $i -lt 20; $i++) {
+                    try { if ((Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 2).StatusCode -eq 200) { $healthy=$true; break } } catch {}
+                    Start-Sleep -Seconds 1
+                }
+            } finally { Stop-Spinner }
+            if (-not $healthy) { throw "Rollback health check failed: $url" }
+            Write-Success "HTTP 200: $url"
+        }
+        $record = [pscustomobject]@{ versionName="v$($versions.Count+1)"; deployedAt=(Get-Date).ToString('o'); backendCommit=$previous.backendCommit; frontendCommit=$previous.frontendCommit; backupPath=$rescue; environment=$cfg.Environment; restoredFrom=$previous.versionName }
+        Save-LocalJson $statePath ([pscustomobject]@{ current=$record; versions=@($versions + $record) })
+        Write-Success "Rollback completed: $($record.versionName) restored $($previous.versionName)"
+    } catch {
+        Write-DeployLog 'ERROR' 'Rollback failed; attempting to restore the pre-rollback deployment.'
+        foreach ($name in $names) { Stop-Service -Name $name -Force -ErrorAction Stop }
+        foreach ($item in $restored) { Move-Item -LiteralPath (Join-Path $root $item) -Destination (Join-Path $snapshot $item) -ErrorAction Stop }
+        foreach ($item in $moved) { Move-Item -LiteralPath (Join-Path $rescue $item) -Destination (Join-Path $root $item) -ErrorAction Stop }
+        foreach ($name in $running) { Start-Service -Name $name -ErrorAction Stop }
+        throw
+    }
+}
 function Show-DeploymentMenu([string]$initialEnvironment) {
     while ($true) {
         $summary = Get-DeploymentConfig
         $chosen = [string]$summary.Environment
-        Write-Host ''
-        Write-Host "ESS Attendance Deployment [$chosen]" -ForegroundColor Cyan
-        Write-Host "Install root: $($summary.InstallRoot)"
-        Write-Host "Browser URL: $(Resolve-FrontendOrigin $summary)"
-        Write-Host "Image storage: $($summary.MediaStoragePath)"
+        Clear-Host
+        Write-Host '============================================' -ForegroundColor Cyan
+        Write-Host ' ESS Attendance Deployment Manager' -ForegroundColor Cyan
+        Write-Host '============================================' -ForegroundColor Cyan
+        Write-Host " Environment: $chosen"
+        Write-Host " Install path: $($summary.InstallRoot)"
+        Write-Host " Image storage: $($summary.MediaStoragePath)"
         $statePath = Join-Path $summary.InstallRoot 'deployment-state.json'
         if (Test-Path -LiteralPath $statePath) {
-            try { $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json; Write-Host "Deployment: $($state.current.versionName)" -ForegroundColor Green } catch { Write-Warning 'Cannot read deployment history' }
+            try { $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json; Write-Host " Deployment: $($state.current.versionName)" -ForegroundColor Green } catch { Write-Warning 'Cannot read deployment history' }
         }
-        Write-Host '1. Install / Update'
-        Write-Host '2. Update configuration'
-        Write-Host '3. Update database / secrets'
-        Write-Host '4. Service status'
-        Write-Host '5. Start services'
-        Write-Host '6. Stop services'
-        Write-Host '7. Restart services'
-        Write-Host '8. Dry run'
-        Write-Host '9. Open active configuration (edit Environment and values)'
-        Write-Host '10. Check prerequisites and installation status'
-        Write-Host 'Q. Exit'
+        Write-Host ''
+        Write-Host '1) Check prerequisites'
+        Write-Host '2) Install / Update complete deployment'
+        Write-Host '3) Service status / health check'
+        Write-Host '4) Start services'
+        Write-Host '5) Stop services'
+        Write-Host '6) Restart services'
+        Write-Host '7) Open logs folder'
+        Write-Host '8) Rollback deployment'
+        Write-Host 'Q) Quit'
         $choice = Read-Host 'Select option'
         try {
             switch ($choice) {
-                '1' { Invoke-MenuChild $chosen @('-DriveConfirmed') }
-                '10' { Show-Preflight $summary $chosen }
-                '2' { Invoke-MenuChild $chosen @('-Configure') }
-                '3' { Invoke-MenuChild $chosen @('-ConfigureSecrets') }
-                '4' { Invoke-MenuChild $chosen @('-Status') }
-                '8' { Invoke-MenuChild $chosen @('-DryRun') }
-                '9' { Start-Process notepad.exe -ArgumentList ('"' + (Join-Path $PSScriptRoot 'deploy.config.json') + '"') -Wait }
-                { $_ -in @('5','6','7') } {
+                '1' { Test-SystemPrerequisites; Show-Preflight $summary $chosen }
+                '2' { Invoke-MenuChild $chosen @('-DriveConfirmed') }
+                '3' { Invoke-MenuChild $chosen @('-Status') }
+                '7' { $dir = Join-Path $summary.InstallRoot 'logs'; if (Test-Path -LiteralPath $dir) { Invoke-Item -LiteralPath $dir } else { Write-Warning 'No logs folder yet.' } }
+                '8' { Invoke-MenuChild $chosen @('-Rollback') }
+                { $_ -in @('4','5','6') } {
                     $prefix = if ($chosen -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
                     $names = @("$prefix-backend","$prefix-frontend","$prefix-caddy")
                     foreach ($name in $names) { if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { throw "Service not installed: $name" } }
-                    if ($choice -in @('6','7')) { for ($i=$names.Count-1; $i -ge 0; $i--) { Stop-Service -Name $names[$i] -ErrorAction Stop } }
-                    if ($choice -in @('5','7')) { foreach ($name in $names) { Start-Service -Name $name -ErrorAction Stop } }
+                    if ($choice -in @('5','6')) { for ($i=$names.Count-1; $i -ge 0; $i--) { Stop-Service -Name $names[$i] -ErrorAction Stop } }
+                    if ($choice -in @('4','6')) { foreach ($name in $names) { Start-Service -Name $name -ErrorAction Stop } }
                 }
                 'q' { return }
                 default { Write-Warning 'Invalid option' }
             }
         } catch { Write-Warning $_.Exception.Message }
+        Read-Host 'Press Enter to continue' | Out-Null
     }
 }
 $here = $PSScriptRoot
@@ -300,7 +421,7 @@ $config = Get-DeploymentConfig
 $explicitEnvironment = $PSBoundParameters.ContainsKey('Environment')
 if ($explicitEnvironment -and $Environment -ne $config.Environment) { throw 'Environment argument does not match deploy.config.json; edit the configuration first' }
 $Environment = [string]$config.Environment
-if (-not $explicitEnvironment -and -not ($DryRun -or $Status -or $Configure -or $ConfigureSecrets -or $NonInteractive)) {
+if (-not $explicitEnvironment -and -not ($DryRun -or $Status -or $Configure -or $ConfigureSecrets -or $NonInteractive -or $Rollback)) {
     if (-not (Select-InstallDrive $config $Environment)) { Write-Host 'Cancelled.'; return }
     Assert-ConfigIsolation $config
     Save-DeploymentConfig $config
@@ -312,7 +433,9 @@ if (($DryRun -or $Status) -and ($Configure -or $ConfigureSecrets)) { throw 'Do n
 if ($NonInteractive -and ($Configure -or $ConfigureSecrets)) { throw 'Configuration requires interactive input' }
 if ($Configure) { Edit-DeploymentConfig $config $configPath $Environment; return }
 if ($ConfigureSecrets) { Initialize-DeploymentSecrets $secretsPath $Environment -Edit -NoPrompt:$NonInteractive; return }
+if ($Rollback) { Invoke-ManualRollback $config; return }
 if (-not ($DryRun -or $Status)) {
+    Initialize-DeployLog $config
     Write-Step 'Checking network access'
     $oldProgress = $ProgressPreference
     try {
@@ -450,14 +573,18 @@ function Initialize-MediaStorage {
 }
 function Wait-Health([string]$url) {
     Write-Step "Health check: $url"
-    for ($attempt = 0; $attempt -lt 20; $attempt++) {
-        try {
-            $response = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 2
-            if ($response.StatusCode -eq 200) { Write-Success "HTTP 200: $url"; return }
-        } catch { }
-        Start-Sleep -Seconds 1
-    }
-    throw "Health check failed: $url"
+    Start-Spinner 'Waiting for health check...'
+    try {
+        for ($attempt = 0; $attempt -lt 20; $attempt++) {
+            try {
+                $response = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 2
+                if ($response.StatusCode -eq 200) { Stop-Spinner; Write-Success "HTTP 200: $url"; return }
+            } catch { }
+            Start-Sleep -Seconds 1
+        }
+        Write-DeployLog 'ERROR' "Health check failed: $url"
+        throw "Health check failed: $url"
+    } finally { Stop-Spinner }
 }
 
 $ports = @([int]$config.FrontendPort, [int]$config.BackendPort, [int]$config.CaddyPort, [int]$config.CaddyAdminPort)
@@ -527,8 +654,9 @@ if (-not (Test-Path $caddyExe)) {
     if (-not [Environment]::Is64BitOperatingSystem) { throw 'Automatic Caddy download requires 64-bit Windows' }
     Write-Step 'Downloading Caddy for Windows'
     $oldProgress = $ProgressPreference
+    Start-Spinner 'Downloading Caddy...'
     try { $ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -Uri 'https://caddyserver.com/api/download?os=windows&arch=amd64' -OutFile $caddyExe -UseBasicParsing }
-    finally { $ProgressPreference = $oldProgress }
+    finally { Stop-Spinner; $ProgressPreference = $oldProgress }
     Write-Success 'Caddy downloaded'
 }
 & $caddyExe version
@@ -671,7 +799,7 @@ $runningBefore = @($services | Where-Object { (Get-Service -Name $_ -ErrorAction
 $createdServices = @()
 $swapStarted = $false
 try {
-    if (Test-Path $caddyfile) { $oldCaddyfile = Get-Content $caddyfile -Raw }
+    if (Test-Path $caddyfile) { $oldCaddyfile = Get-Content $caddyfile -Raw; Copy-Item -LiteralPath $caddyfile -Destination (Join-Path $backup 'Caddyfile') }
     foreach ($runner in $runnerNames) {
         $runnerPath = Join-Path $installRoot $runner
         if (Test-Path $runnerPath) { Copy-Item $runnerPath (Join-Path $backup $runner) }
@@ -737,8 +865,10 @@ try {
     } catch { Write-Warning "Deployment healthy but version record could not be saved: $_" }
     Write-Success "Deployment healthy at $frontendOrigin"
     Write-Host "Backup: $backup"
+    Write-DeployLog 'END' 'Deployment completed successfully.'
 } catch {
     $failure = $_
+    Write-DeployLog 'ERROR' 'Deployment failed; see console for details.'
     Write-Warning "Deployment failed: $($failure.Exception.Message)"
     if (-not $swapStarted) { throw $failure }
     Write-Step 'Restoring previous application and service state'
