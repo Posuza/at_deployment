@@ -9,7 +9,7 @@
   "CaddyPort": 9093,
   "CaddyAdminPort": 2023,
   "ApiPrefix": "/api",
-  "FrontendPublicUrl": "http://localhost:9093",
+  "FrontendPublicUrl": null,
   "MediaStoragePath": "C:\\ESS\\Ess_TA_DEV\\at_image",
   "InstallRoot": "C:\\ESS\\Ess_TA_DEV"
 }
