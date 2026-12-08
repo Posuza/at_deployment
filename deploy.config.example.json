@@ -10,8 +10,7 @@
     "CaddyPort": 9092,
     "CaddyAdminPort": 2022,
     "ApiPrefix": "/api",
-    "MediaStoragePath": "D:\\ESS\\ess_ta\\at_image",
-    "InstallRoot": "C:\\ESS\\ess_ta"
+    "MediaStoragePath": "D:\\ESS\\ess_ta\\at_image"
 }
 
 // Development: copy only this object into deploy.config.json if deploying development.
@@ -26,6 +25,5 @@
     "CaddyPort": 9093,
     "CaddyAdminPort": 2023,
     "ApiPrefix": "/api",
-    "MediaStoragePath": "D:\\ESS\\Ess_TA_DEV\\at_image",
-    "InstallRoot": "C:\\ESS\\Ess_TA_DEV"
+    "MediaStoragePath": "D:\\ESS\\Ess_TA_DEV\\at_image"
 }

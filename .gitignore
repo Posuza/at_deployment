@@ -8,3 +8,5 @@ production.secrets.json
 development.secrets.json
 
 deploy.secrets.json.tmp
+
+.install-root-*.local.json

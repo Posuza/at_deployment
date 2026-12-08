@@ -111,15 +111,50 @@ function Get-DeploymentConfig {
     $cfg = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
     if ($cfg.PSObject.Properties['production'] -or $cfg.PSObject.Properties['development']) { throw 'Old nested config: back it up and retain only the desired environment object as deploy.config.json' }
     if ($cfg.Environment -notin @('production','development')) { throw 'Set Environment to production or development in deploy.config.json' }
-    foreach ($key in @('FrontendRepo','FrontendBranch','BackendRepo','BackendBranch','InstallRoot','MediaStoragePath','ApiPrefix','FrontendPort','BackendPort','CaddyPort','CaddyAdminPort')) {
+    foreach ($key in @('FrontendRepo','FrontendBranch','BackendRepo','BackendBranch','MediaStoragePath','ApiPrefix','FrontendPort','BackendPort','CaddyPort','CaddyAdminPort')) {
         if (-not $cfg.PSObject.Properties[$key]) { throw "Missing configuration property: $key" }
         if (-not [string]$cfg.$key) { throw "Missing configuration value: $key" }
     }
+    $cfg | Add-Member -NotePropertyName InstallRoot -NotePropertyValue (Resolve-InstallRoot $cfg) -Force
     return $cfg
 }
+function Get-InstallRoots($cfg) {
+    $folder = if ($cfg.Environment -eq 'development') { 'Ess_TA_DEV' } else { 'ess_ta' }
+    foreach ($drive in @(Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Name -match '^[A-Z]$' -and (Test-Path -LiteralPath ($_.Name + ':\')) } | Sort-Object Name)) {
+        Join-Path ($drive.Name + ':\') ("ESS\" + $folder)
+    }
+}
+function Resolve-InstallRoot($cfg) {
+    $roots = @(Get-InstallRoots $cfg)
+    if (-not $roots.Count) { throw 'No available filesystem drive.' }
+    $prefix = if ($cfg.Environment -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
+    $services = @(Get-CimInstance Win32_Service -Filter "Name='$prefix-backend' OR Name='$prefix-frontend' OR Name='$prefix-caddy' OR Name='$prefix-report-worker'" -ErrorAction Stop)
+    if ($services.Count) {
+        $matching = @($roots | Where-Object {
+            $candidate = $_
+            @($services | Where-Object { $_.PathName -notmatch [regex]::Escape((Join-Path $candidate 'deploy.ps1')) }).Count -eq 0
+        })
+        if ($matching.Count -ne 1) { throw 'Existing services do not identify one supported installation root; inspect service registrations before deployment.' }
+        return $matching[0]
+    }
+    $healthy = @($roots | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'deployment-state.json') })
+    if ($healthy.Count -gt 1) { throw 'Multiple recorded deployments found. Reconcile them before continuing.' }
+    if ($healthy.Count -eq 1) { return $healthy[0] }
+    $selectionPath = Join-Path $PSScriptRoot (".install-root-" + $cfg.Environment + ".local.json")
+    if (Test-Path -LiteralPath $selectionPath) {
+        $saved = Get-Content -LiteralPath $selectionPath -Raw | ConvertFrom-Json
+        if ([string]$saved.InstallRoot -in $roots) { return [string]$saved.InstallRoot }
+    }
+    if ([string]$cfg.InstallRoot -in $roots) { return [string]$cfg.InstallRoot }
+    $default = @($roots | Where-Object { $_ -match '^C:' })
+    if ($default.Count) { return $default[0] }
+    return $roots[0]
+}
 function Save-DeploymentConfig($cfg) {
-    $cfg.PSObject.Properties.Remove('FrontendPublicUrl')
-    Save-LocalJson (Join-Path $PSScriptRoot 'deploy.config.json') $cfg
+    $selectionPath = Join-Path $PSScriptRoot (".install-root-" + $cfg.Environment + ".local.json")
+    Save-LocalJson $selectionPath ([pscustomobject]@{InstallRoot=[string]$cfg.InstallRoot})
+    $editable = $cfg | Select-Object -Property * -ExcludeProperty InstallRoot,FrontendPublicUrl,DatabaseName
+    Save-LocalJson (Join-Path $PSScriptRoot 'deploy.config.json') $editable
 }
 function Resolve-FrontendOrigin($cfg, [switch]$Prompt) {
     $origin = ''
@@ -155,22 +190,23 @@ function Assert-ConfigIsolation($candidate) {
     if (@(Get-Service -Name @("$otherPrefix-backend","$otherPrefix-frontend","$otherPrefix-caddy","$otherPrefix-report-worker") -ErrorAction SilentlyContinue).Count) { throw 'Other attendance environment services exist on this machine. Back up and reconcile the existing installation before changing environments.' }
 }
 function Select-InstallDrive($cfg, [string]$envName) {
-    $drives = @(Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Name -match '^[A-Z]$' -and (Test-Path -LiteralPath ($_.Name + ':\')) } | ForEach-Object { $_.Name.ToUpperInvariant() } | Sort-Object)
-    $oldRoot = [IO.Path]::GetFullPath([string]$cfg.InstallRoot).TrimEnd('\')
-    $oldDrive = [IO.Path]::GetPathRoot($oldRoot)
-    $current = $oldDrive.Substring(0,1).ToUpperInvariant()
+    $roots = @(Get-InstallRoots $cfg)
+    $drives = @($roots | ForEach-Object { $_.Substring(0,1).ToUpperInvariant() })
+    $oldRoot = [string]$cfg.InstallRoot
+    $current = $oldRoot.Substring(0,1).ToUpperInvariant()
     Write-Host "Available installation drives: $($drives -join ', ')"
     $choice = (Read-Host "Install drive [$current] (Q to cancel)").Trim().ToUpperInvariant().TrimEnd('\').TrimEnd(':')
     if ($choice -eq 'Q') { return $false }
     if (-not $choice) { $choice = $current }
     if ($choice -notin $drives) { throw "Invalid or unavailable drive: $choice" }
-    if ($choice -ne $current) {
+    $newRoot = @($roots | Where-Object { $_.Substring(0,1) -eq $choice })[0]
+    if ($newRoot -ne $oldRoot) {
         $prefix = if ($envName -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
         $services = @(Get-Service -Name @("$prefix-backend","$prefix-frontend","$prefix-caddy","$prefix-report-worker") -ErrorAction SilentlyContinue)
-        if ($services.Count -or (Test-Path -LiteralPath $oldRoot)) { throw 'Existing installation or service detected; changing the installation drive requires manual migration.' }
-        $relative = $oldRoot.Substring($oldDrive.Length)
-        $newRoot = Join-Path ($choice + ':\') $relative
-        if (Test-Path -LiteralPath $newRoot) { throw 'Target installation directory already exists; inspect it before changing drives.' }
+        if ($services.Count -or (Test-Path -LiteralPath (Join-Path $oldRoot 'deployment-state.json'))) { throw 'Existing registered services or recorded deployment detected; drive migration requires manual review.' }
+        if (Test-Path -LiteralPath (Join-Path $newRoot 'deployment-state.json')) { throw 'Target contains an existing recorded deployment; inspect before continuing.' }
+        if (Test-Path -LiteralPath $oldRoot) { Write-Warning "Incomplete previous directory retained: $oldRoot" }
+        if (Test-Path -LiteralPath $newRoot) { Write-Warning "Target directory already exists: $newRoot. Existing files will not be deleted automatically." }
         $cfg.InstallRoot = $newRoot
     }
     Write-Host "Selected install root: $($cfg.InstallRoot)" -ForegroundColor Green
@@ -195,11 +231,7 @@ function Confirm-DeploymentCredentials([string]$path) {
 function Edit-DeploymentConfig($cfg, [string]$path, [string]$envName) {
     Write-Host "Configure $envName (Enter keeps current values)" -ForegroundColor Cyan
     foreach ($key in @('FrontendRepo','FrontendBranch','BackendRepo','BackendBranch')) { $cfg.$key = Read-Setting $key ([string]$cfg.$key) -Required }
-    $oldRoot = [string]$cfg.InstallRoot
-    $cfg.InstallRoot = Read-Setting 'Install root' $oldRoot -Required
-    $defaultMedia = [string]$cfg.MediaStoragePath
-    if ($cfg.InstallRoot -ne $oldRoot -and $defaultMedia -eq (Join-Path $oldRoot 'at_image')) { $defaultMedia = Join-Path $cfg.InstallRoot 'at_image' }
-    $cfg.MediaStoragePath = Read-Setting 'Image storage' $defaultMedia -Required
+    $cfg.MediaStoragePath = Read-Setting 'Image storage' ([string]$cfg.MediaStoragePath) -Required
     foreach ($key in @('FrontendPort','BackendPort','CaddyPort','CaddyAdminPort')) { $cfg.$key = [int](Read-Setting $key ([string]$cfg.$key) -Required) }
     Assert-ConfigIsolation $cfg
     Save-DeploymentConfig $cfg

@@ -34,3 +34,5 @@ Run `.\deploy.ps1` in elevated Windows PowerShell. The menu reads the active env
 - `deploy.secrets.example.json`: reference only.
 
 Back up existing local configuration and secrets before pulling. For migration from nested config, retain just the selected environment object, without its outer wrapper. Changing environments does not migrate or remove existing services; the installer refuses installation when other-environment services are registered. Verify database, ports, paths and backups before deployment. Do not use the same database for unrelated environments.
+
+Installation root is resolved from the registered services, recorded deployment, or machine-local drive selection (`.install-root-production.local.json` / `.install-root-development.local.json`), not the editable config. A first installation defaults to C: if available. Startup accepts any available drive. Incomplete old directories are retained. Existing services and recorded deployments still require manual migration. Image storage remains independently configured; selecting E: does not change it.
