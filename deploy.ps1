@@ -373,7 +373,7 @@ function Assert-ConfigIsolation($candidate) {
     if (@($ports | Select-Object -Unique).Count -ne 4 -or @($ports | Where-Object { $_ -lt 1 -or $_ -gt 65535 }).Count -gt 0) { throw 'Ports must be valid and distinct' }
     $root = [IO.Path]::GetFullPath([string]$candidate.InstallRoot).TrimEnd('\')
     $media = [IO.Path]::GetFullPath([string]$candidate.MediaStoragePath).TrimEnd('\')
-    if ($root -eq $media -or $root.StartsWith($media+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Image storage cannot contain the installation root' }
+    if ($root -eq $media -or $root.StartsWith($media+'\',[StringComparison]::OrdinalIgnoreCase) -or $media.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Image storage must be outside and separate from the installation root' }
     $otherPrefix = if ($candidate.Environment -eq 'development') { 'ess-ta' } else { 'ess-ta-dev' }
     if (@(Get-Service -Name @("$otherPrefix-backend","$otherPrefix-frontend","$otherPrefix-caddy","$otherPrefix-report-worker") -ErrorAction SilentlyContinue).Count) { throw 'Other attendance environment services exist on this machine. Back up and reconcile the existing installation before changing environments.' }
 }
@@ -666,21 +666,30 @@ function Assert-ServiceOwnership($cfg,$registered) {
     }
 }
 function Remove-InstallTreeSafely([string]$path) {
-    # Never recurse through junctions or symbolic links (including uploads).
+    # Detach reparse points without walking their targets. Then use native
+    # recursive removal for ordinary directories, not a PowerShell call per file.
     $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
         if ($item.PSIsContainer) { [IO.Directory]::Delete($item.FullName,$false) }
         else { [IO.File]::Delete($item.FullName) }
         return
     }
-    if ($item.PSIsContainer) {
-        foreach ($child in @(Get-ChildItem -LiteralPath $item.FullName -Force -ErrorAction Stop)) {
-            Remove-InstallTreeSafely $child.FullName
+    if (-not $item.PSIsContainer) { Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop; return }
+    $pending = New-Object 'System.Collections.Generic.Stack[string]'
+    $pending.Push($item.FullName)
+    while ($pending.Count -gt 0) {
+        $directory = $pending.Pop()
+        foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($directory)) {
+            $attributes = [IO.File]::GetAttributes($entry)
+            if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+                if ($attributes -band [IO.FileAttributes]::Directory) { [IO.Directory]::Delete($entry,$false) }
+                else { [IO.File]::Delete($entry) }
+            } elseif ($attributes -band [IO.FileAttributes]::Directory) {
+                $pending.Push($entry)
+            }
         }
-        [IO.Directory]::Delete($item.FullName,$false)
-    } else {
-        Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
     }
+    Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
 }
 function Uninstall-Deployment($cfg) {
     Assert-ConfigIsolation $cfg
@@ -747,7 +756,22 @@ function Uninstall-Deployment($cfg) {
     Write-DeployLog 'END' 'Services removed; deleting installation tree.'
     $script:deployLogDir = $null
     $script:deployLog = $null
-    if (Test-Path -LiteralPath $root) { Remove-InstallTreeSafely $root }
+    if (Test-Path -LiteralPath $root) {
+        # Remove the known media alias first, before any recursive cleanup.
+        $alias = Get-Item -LiteralPath (Join-Path $root 'uploads') -Force -ErrorAction SilentlyContinue
+        if ($alias -and ($alias.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            [IO.Directory]::Delete($alias.FullName,$false)
+            Write-Host '    [OK] Detached uploads junction; persistent images untouched.' -ForegroundColor Green
+        }
+        foreach ($child in @(Get-ChildItem -LiteralPath $root -Force -ErrorAction Stop)) {
+            Write-Host "    Removing $($child.Name) ..." -ForegroundColor Yellow
+            Start-Spinner "Removing $($child.Name)..."
+            try { Remove-InstallTreeSafely $child.FullName }
+            finally { Stop-Spinner }
+            Write-Host "    [OK] Removed $($child.Name)" -ForegroundColor Green
+        }
+        [IO.Directory]::Delete($root,$false)
+    }
     if (Test-Path -LiteralPath $root) { throw "Installation directory still exists: $root" }
     Write-Host '    [OK] Complete deployment uninstalled.' -ForegroundColor Green
     Write-Host "    [OK] Persistent image storage preserved: $media" -ForegroundColor Green
@@ -959,33 +983,27 @@ function Ensure-Service([string]$name, [string]$script, [string]$arguments) {
     Write-Success "Service registered: $name"
 }
 function Initialize-MediaStorage {
-    if ($mediaStorage -eq $uploadsAlias -or $mediaStorage.StartsWith($uploadsAlias + '\', [StringComparison]::OrdinalIgnoreCase) -or $uploadsAlias.StartsWith($mediaStorage + '\', [StringComparison]::OrdinalIgnoreCase)) {
-        throw 'MediaStoragePath must be separate from the uploads alias'
+    Write-Step "Initialize persistent image storage: $mediaStorage"
+    if ($mediaStorage -eq $installRoot -or $mediaStorage.StartsWith($installRoot + '\',[StringComparison]::OrdinalIgnoreCase) -or $installRoot.StartsWith($mediaStorage + '\',[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'MediaStoragePath must be outside the installation root'
     }
-    foreach ($reserved in @($backend, $frontend, (Join-Path $installRoot 'exports'), (Join-Path $installRoot 'caddy'))) {
-        if ($mediaStorage -eq $reserved -or $mediaStorage.StartsWith($reserved + '\', [StringComparison]::OrdinalIgnoreCase)) { throw "MediaStoragePath overlaps $reserved" }
-    }
+    New-Item -ItemType Directory -Path $mediaStorage -Force | Out-Null
     $existing = Get-Item -LiteralPath $uploadsAlias -Force -ErrorAction SilentlyContinue
     if ($existing -and ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         $target = [string](@($existing.Target)[0])
         if (-not $target -or [IO.Path]::GetFullPath($target).TrimEnd('\') -ne $mediaStorage) { throw 'Existing uploads junction points to a different directory; inspect manually' }
-        Assert-Path $mediaStorage 'Persistent image storage'
-        return
-    }
-    if ($existing -and -not $existing.PSIsContainer) { throw 'Uploads path is not a directory' }
-    if ($existing) {
-        if (Test-Path -LiteralPath $mediaStorage) { throw 'Both uploads and at_image exist; reconcile existing files manually before deployment' }
-        New-Item -ItemType Directory -Path (Split-Path $mediaStorage -Parent) -Force | Out-Null
-        # Same-volume rename only; never copy/delete attendance images automatically.
-        if ([IO.Path]::GetPathRoot($uploadsAlias) -ne [IO.Path]::GetPathRoot($mediaStorage)) { throw 'Existing uploads migration across drives requires manual copy and verification' }
-        [IO.Directory]::Move($uploadsAlias, $mediaStorage)
-        try { New-Item -ItemType Junction -Path $uploadsAlias -Target $mediaStorage -ErrorAction Stop | Out-Null }
-        catch { if (-not (Test-Path -LiteralPath $uploadsAlias)) { [IO.Directory]::Move($mediaStorage, $uploadsAlias) }; throw }
     } else {
-        New-Item -ItemType Directory -Path $mediaStorage -Force | Out-Null
+        if ($existing) {
+            if (-not $existing.PSIsContainer -or @(Get-ChildItem -LiteralPath $uploadsAlias -Force).Count) { throw 'Local uploads contains data; reconcile it with persistent image storage before deployment' }
+            [IO.Directory]::Delete($uploadsAlias,$false)
+        }
         New-Item -ItemType Junction -Path $uploadsAlias -Target $mediaStorage -ErrorAction Stop | Out-Null
     }
+    $alias = Get-Item -LiteralPath $uploadsAlias -Force -ErrorAction Stop
+    if (-not ($alias.Attributes -band [IO.FileAttributes]::ReparsePoint) -or [IO.Path]::GetFullPath([string](@($alias.Target)[0])).TrimEnd('\') -ne $mediaStorage) { throw 'Uploads junction verification failed' }
+    Write-Success "Uploads compatibility junction: $uploadsAlias -> $mediaStorage"
 }
+
 function Wait-Health([string]$url) {
     $label = Get-HealthEndpointName $url $config
     Write-Step "Health check: $label ($url)"
@@ -1315,7 +1333,7 @@ try {
     $probe = Join-Path $mediaStorage (".deployment-probe-" + [guid]::NewGuid().ToString('N'))
     try {
         [IO.File]::WriteAllText($probe,'media storage verification')
-        if (-not (Test-Path -LiteralPath $probe -PathType Leaf)) { throw 'Media storage write verification failed' }
+        if (-not (Test-Path -LiteralPath $probe -PathType Leaf) -or -not (Test-Path -LiteralPath (Join-Path $uploadsAlias (Split-Path $probe -Leaf)) -PathType Leaf)) { throw 'Media storage or uploads junction write verification failed' }
     } finally {
         if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe -Force -ErrorAction Stop }
     }
