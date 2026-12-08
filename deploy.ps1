@@ -172,12 +172,25 @@ function Resolve-InstallRoot($cfg) {
     $prefix = if ($cfg.Environment -eq 'development') { 'ess-ta-dev' } else { 'ess-ta' }
     $services = @(Get-CimInstance Win32_Service -Filter "Name='$prefix-backend' OR Name='$prefix-frontend' OR Name='$prefix-caddy' OR Name='$prefix-report-worker'" -ErrorAction Stop)
     if ($services.Count) {
+        # Servy SCM ImagePath identifies the wrapper, not necessarily its child script.
         $matching = @($roots | Where-Object {
             $candidate = $_
             @($services | Where-Object { $_.PathName -notmatch [regex]::Escape((Join-Path $candidate 'deploy.ps1')) }).Count -eq 0
         })
-        if ($matching.Count -ne 1) { throw 'Existing services do not identify one supported installation root; inspect service registrations before deployment.' }
-        return $matching[0]
+        if ($matching.Count -eq 1) { return $matching[0] }
+        $recorded = @($roots | Where-Object {
+            $candidate = $_
+            try {
+                $state = Get-Content -LiteralPath (Join-Path $candidate 'deployment-state.json') -Raw -ErrorAction Stop | ConvertFrom-Json
+                $state.current.environment -eq $cfg.Environment -and
+                    (Test-Path -LiteralPath (Join-Path $candidate 'deploy.ps1') -PathType Leaf) -and
+                    (Test-Path -LiteralPath (Join-Path $candidate 'runtime.config.json') -PathType Leaf) -and
+                    (Test-Path -LiteralPath (Join-Path $candidate 'backend')) -and
+                    (Test-Path -LiteralPath (Join-Path $candidate 'frontend'))
+            } catch { $false }
+        })
+        if ($recorded.Count -eq 1) { return $recorded[0] }
+        throw 'Existing services do not identify one supported installation root and no unique recorded deployment was found; inspect service registrations before deployment.'
     }
     $healthy = @($roots | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'deployment-state.json') })
     if ($healthy.Count -gt 1) { throw 'Multiple recorded deployments found. Reconcile them before continuing.' }
