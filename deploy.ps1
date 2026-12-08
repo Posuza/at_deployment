@@ -41,12 +41,14 @@ if ($Mode -ne 'Deploy') {
 }
 
 trap {
+    $originalError = $_
     Stop-Spinner
     if ($script:deployLog) {
-        Write-DeployLog 'ERROR' 'Deployment terminated. See the console error and component logs.'
+        Write-DeployLog 'ERROR' $originalError.Exception.Message
         Write-Host "Deployment log: $script:deployLog" -ForegroundColor Yellow
     }
-    throw
+    Write-Host ("ERROR: " + $originalError.Exception.Message) -ForegroundColor Red
+    exit 1
 }
 function Initialize-DeployLog($cfg) {
     $dir = Join-Path $cfg.InstallRoot 'logs\deployment'
