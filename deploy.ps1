@@ -156,7 +156,7 @@ function Save-DeploymentConfig($cfg) {
     $editable = $cfg | Select-Object -Property * -ExcludeProperty InstallRoot,FrontendPublicUrl,DatabaseName
     Save-LocalJson (Join-Path $PSScriptRoot 'deploy.config.json') $editable
 }
-function Resolve-FrontendOrigin($cfg, [switch]$Prompt) {
+function Resolve-FrontendOrigin($cfg) {
     $origin = ''
     $runtimePath = Join-Path $cfg.InstallRoot 'runtime.config.json'
     if (Test-Path -LiteralPath $runtimePath) {
@@ -173,7 +173,6 @@ function Resolve-FrontendOrigin($cfg, [switch]$Prompt) {
     }
     if (-not $origin) { $origin = [string]$cfg.FrontendPublicUrl } # Legacy config migration only.
     if (-not $origin) { $origin = "http://$([System.Net.Dns]::GetHostName()):$($cfg.CaddyPort)" }
-    if ($Prompt) { $origin = Read-Setting 'Browser URL (Enter keeps detected or installed value)' $origin -Required }
     $origin = $origin.Trim().TrimEnd('/')
     $uri = $null
     if (-not [Uri]::TryCreate($origin, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -notin @('http','https') -or $uri.AbsolutePath -ne '/' -or $uri.Query -or $uri.Fragment -or $uri.UserInfo -or $uri.IsLoopback) { throw 'Browser URL must be a reachable HTTP(S) origin, without credentials, path, query or fragment' }
@@ -506,7 +505,7 @@ if (-not ($DryRun -or $Status)) {
     foreach ($path in @($config.InstallRoot,$config.MediaStoragePath)) {
         if (-not (Test-Path -LiteralPath ([IO.Path]::GetPathRoot([string]$path)))) { throw "Configured drive unavailable: $path" }
     }
-    $frontendOrigin = Resolve-FrontendOrigin $config -Prompt:(-not $NonInteractive)
+    $frontendOrigin = Resolve-FrontendOrigin $config
     Initialize-DeploymentSecrets $secretsPath $Environment -NoPrompt:($NonInteractive -or $DriveConfirmed)
     Write-Host "Environment: $Environment"
     Write-Host "Install root: $($config.InstallRoot)"
