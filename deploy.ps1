@@ -465,6 +465,7 @@ $explicitEnvironment = $PSBoundParameters.ContainsKey('Environment')
 if ($explicitEnvironment -and $Environment -ne $config.Environment) { throw 'Environment argument does not match deploy.config.json; edit the configuration first' }
 $Environment = [string]$config.Environment
 if (-not $explicitEnvironment -and -not ($DryRun -or $Status -or $Configure -or $ConfigureSecrets -or $NonInteractive -or $Rollback)) {
+    Write-Host "Detected environment from deploy.config.json: $Environment" -ForegroundColor Cyan
     Write-Step 'STEP 1: Confirm installation root'
     if (-not (Select-InstallDrive $config $Environment)) { Write-Host 'Cancelled.'; return }
     Assert-ConfigIsolation $config
