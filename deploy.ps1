@@ -947,17 +947,24 @@ function Initialize-MediaStorage {
     $existing = Get-Item -LiteralPath $uploadsAlias -Force -ErrorAction SilentlyContinue
     if ($existing -and ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         $target = [string](@($existing.Target)[0])
-        if (-not $target -or [IO.Path]::GetFullPath($target).TrimEnd('\') -ne $mediaStorage) { throw 'Existing uploads junction points to a different directory; inspect manually' }
-    } else {
-        if ($existing) {
-            if (-not $existing.PSIsContainer -or @(Get-ChildItem -LiteralPath $uploadsAlias -Force).Count) { throw 'Local uploads contains data; reconcile it with persistent image storage before deployment' }
-            [IO.Directory]::Delete($uploadsAlias,$false)
-        }
-        New-Item -ItemType Junction -Path $uploadsAlias -Target $mediaStorage -ErrorAction Stop | Out-Null
+        if (-not $existing.PSIsContainer -or -not $target -or [IO.Path]::GetFullPath($target).TrimEnd('\') -ne $mediaStorage) { throw 'Unexpected legacy uploads link; inspect manually' }
+    } elseif ($existing -and (-not $existing.PSIsContainer -or @(Get-ChildItem -LiteralPath $uploadsAlias -Force).Count)) {
+        throw 'Local uploads contains data; reconcile it with persistent storage before deployment'
     }
-    $alias = Get-Item -LiteralPath $uploadsAlias -Force -ErrorAction Stop
-    if (-not ($alias.Attributes -band [IO.FileAttributes]::ReparsePoint) -or [IO.Path]::GetFullPath([string](@($alias.Target)[0])).TrimEnd('\') -ne $mediaStorage) { throw 'Uploads junction verification failed' }
-    Write-Success "Uploads compatibility junction: $uploadsAlias -> $mediaStorage"
+}
+function Remove-LegacyUploadsAlias {
+    # Only called after the new direct-storage backend has passed health checks.
+    # Keep the old junction intact until then, for automatic rollback.
+    $existing = Get-Item -LiteralPath $uploadsAlias -Force -ErrorAction SilentlyContinue
+    if (-not $existing) { return }
+    if ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        $target = [string](@($existing.Target)[0])
+        if (-not $existing.PSIsContainer -or -not $target -or [IO.Path]::GetFullPath($target).TrimEnd('\') -ne $mediaStorage) { throw 'Unexpected legacy uploads link; inspect manually' }
+    } elseif (-not $existing.PSIsContainer -or @(Get-ChildItem -LiteralPath $uploadsAlias -Force).Count) {
+        throw 'Local uploads contains data; refusing to delete it'
+    }
+    [IO.Directory]::Delete($existing.FullName,$false)
+    Write-Success 'Removed legacy uploads alias; persistent image storage untouched'
 }
 
 function Wait-Health([string]$url) {
@@ -1028,7 +1035,7 @@ if (-not $DryRun) {
 
 Write-Host "Source: $sourceRoot"
 Write-Host "Install: $installRoot"
-Write-Host "Image storage: $mediaStorage (via $uploadsAlias)"
+Write-Host "Image storage: $mediaStorage (direct backend access)"
 if ($DryRun) { $frontendOrigin = Resolve-FrontendOrigin $config }
 Write-Host "Public origin: $frontendOrigin"
 Write-Host "Frontend: 127.0.0.1:$($config.FrontendPort)"
@@ -1226,7 +1233,7 @@ Push-Location $backendStage
 try {
     Invoke-LoggedCommand -File $pythonExe -Arguments @('-m','venv','.venv') -Label 'Create Python environment' -Component 'backend'
     Invoke-LoggedCommand -File (Join-Path $backendStage '.venv\Scripts\python.exe') -Arguments @('-m','pip','install','--disable-pip-version-check','--progress-bar','off','-r','requirements.txt') -Label 'Install backend dependencies' -Component 'backend'
-    $mediaCheck = "from app.core.config import settings; assert settings.DB_DRIVER == 'mysql'; from app.services.image_storage import ImageStorageService; from pathlib import Path; import os; expected=Path(os.environ['ESS_EXPECTED_MEDIA']).resolve(); root=ImageStorageService.UPLOAD_ROOT; assert root.resolve() == expected or (not hasattr(settings,'MEDIA_STORAGE_PATH') and root.name == 'uploads')"
+    $mediaCheck = "from app.core.config import settings; assert settings.DB_DRIVER == 'mysql'; from app.services.image_storage import ImageStorageService; from pathlib import Path; import os; expected=Path(os.environ['ESS_EXPECTED_MEDIA']).resolve(); root=ImageStorageService.UPLOAD_ROOT; assert hasattr(settings,'MEDIA_STORAGE_PATH') and settings.MEDIA_STORAGE_PATH and root.resolve() == expected and settings.media_storage_path == expected, 'Backend does not support configured direct image storage'"
     $priorExpectedMedia = [Environment]::GetEnvironmentVariable('ESS_EXPECTED_MEDIA','Process')
     $env:ESS_EXPECTED_MEDIA = $mediaStorage
     try {
@@ -1329,7 +1336,7 @@ if ($backendChanged) { $changedItems += 'backend' }
 if ($frontendChanged) { $changedItems += 'frontend' }
 if ($caddyChanged) { $changedItems += 'Caddyfile' }
 $healthUrls = @("http://127.0.0.1:$($config.BackendPort)/health","http://127.0.0.1:$($config.FrontendPort)/","http://127.0.0.1:$($config.CaddyPort)$($config.ApiPrefix)/health","http://127.0.0.1:$($config.CaddyPort)/","http://127.0.0.1:$($config.CaddyAdminPort)/config/")
-if (-not $changedItems.Count -and -not $services.Count -and -not $rollbackTarget) {
+if (-not $changedItems.Count -and -not $services.Count -and -not $rollbackTarget -and -not (Get-Item -LiteralPath $uploadsAlias -Force -ErrorAction SilentlyContinue)) {
     foreach ($name in @($backendService,$frontendService,$caddyService)) { Set-AttendanceServiceState $name 'start' }
     foreach ($url in $healthUrls) { Wait-Health $url }
     Write-Success "Everything is already current: $($priorState.current.versionName). No new deployment version created."
@@ -1362,7 +1369,7 @@ try {
     $probe = Join-Path $mediaStorage (".deployment-probe-" + [guid]::NewGuid().ToString('N'))
     try {
         [IO.File]::WriteAllText($probe,'media storage verification')
-        if (-not (Test-Path -LiteralPath $probe -PathType Leaf) -or -not (Test-Path -LiteralPath (Join-Path $uploadsAlias (Split-Path $probe -Leaf)) -PathType Leaf)) { throw 'Media storage or uploads junction write verification failed' }
+        if (-not (Test-Path -LiteralPath $probe -PathType Leaf)) { throw 'Direct media storage write verification failed' }
     } finally {
         if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe -Force -ErrorAction Stop }
     }
@@ -1405,6 +1412,14 @@ try {
             else { Write-Host "Retired worker unregistered: $workerService" -ForegroundColor Green }
         } catch { Write-Warning "Could not unregister retired worker: $workerService" }
     }
+    # Verify the active backend uses the explicit physical path, even when its code was unchanged.
+    $oldExpectedMedia = [Environment]::GetEnvironmentVariable('ESS_EXPECTED_MEDIA','Process')
+    $env:ESS_EXPECTED_MEDIA = $mediaStorage
+    Push-Location $backend
+    try {
+        $directCheck = "from pathlib import Path; import os; from app.core.config import settings; from app.services.image_storage import ImageStorageService; from app.main import UPLOAD_DIR; expected=Path(os.environ['ESS_EXPECTED_MEDIA']).resolve(); assert settings.MEDIA_STORAGE_PATH and settings.media_storage_path == expected and ImageStorageService.UPLOAD_ROOT.resolve() == expected and UPLOAD_DIR.resolve() == expected"
+        Invoke-LoggedCommand -File (Join-Path $backend '.venv\Scripts\python.exe') -Arguments @('-c',$directCheck) -Label 'Verify active direct image storage' -Component 'backend' -Sensitive
+    } finally { Pop-Location; [Environment]::SetEnvironmentVariable('ESS_EXPECTED_MEDIA',$oldExpectedMedia,'Process') }
     # MO-style version state: only current + previous successful revisions.
     # Keep an increasing counter even when manually switching back to an older label.
     $history = @()
@@ -1438,6 +1453,7 @@ try {
         else { Write-Success "Deployment promoted: $version" }
     } else { Write-Success "Services repaired; deployment remains $($priorState.current.versionName)" }
     $recoveryVerified = $true
+    try { Remove-LegacyUploadsAlias } catch { Write-Warning "Legacy uploads alias could not be removed: $($_.Exception.Message)" }
     Write-Success "Deployment healthy at $frontendOrigin"
     Write-DeployLog 'END' 'Deployment completed successfully.'
 } catch {
